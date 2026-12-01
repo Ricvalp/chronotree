@@ -41,6 +41,20 @@ curves and quantiles retain all raw values. Use a fresh output directory when
 changing this analysis setting; the script refuses to overwrite an existing
 nonempty report directory.
 
+To refresh a copied report with the latest HTML controls, without the original
+label shards or any model computation:
+
+```bash
+uv run python scripts/plot_utility_gains.py \
+  --report runs/chronotree_gain_distribution \
+  --html-output runs/chronotree_gain_distribution/index_log.html
+```
+
+This verifies the copied report's artifact checksums and embedded summaries,
+then reuses its existing plot data. The original `index.html`, numerical files
+and completion receipt remain unchanged. The new HTML has a separate
+`index_log.html.provenance.json` recording its source and renderer.
+
 ## What an effect means
 
 For a fixed decision, history context, candidate and shared flow-noise/time draw:
@@ -72,6 +86,11 @@ whether unequal candidate pools dominate the picture.
 - **Signed histogram and empirical cumulative distribution:** reveal the mass
   near zero and both helpful and harmful refinements. A declared numerical
   near-zero cutoff is not a task-relevance or success threshold.
+  Histogram y values are fractions of all candidates in each bin, not density.
+  The near-zero zoom retains that same denominator rather than renormalizing
+  the visible candidates. **Histogram y-axis → Log** switches both histogram
+  y axes; x remains signed and linear. Empty bins are hidden only in log display
+  without adding artificial counts. This choice persists when changing filters.
 - **Tail probabilities:** show the fraction exceeding each effect magnitude,
   with positive, negative and absolute tails on logarithmic axes.
 - **Concentration curves and top fractions:** show how much positive, negative
@@ -90,16 +109,31 @@ they are not independent experimental repetitions.
 
 ## Validation and data availability
 
-The current pilot's label files are on the HPC and are absent from the workstation.
-Older local S0 measurements cannot substitute for this dataset. Implementation
-checks use explicitly synthetic CPU fixtures; no empirical claim about sparsity,
-tail shape or a power law is made before the real report is generated.
+The pilot's raw label files remain on the HPC. Its completed real report was
+copied to `runs/chronotree_gain_distribution/` and can be refreshed locally from
+the embedded plot data. Older local S0 measurements cannot substitute for this
+dataset. Unit tests use explicitly synthetic CPU fixtures.
 
-Implementation verification: ten CPU tests cover raw signed gains, packet-cost
+In the copied S_STD95k fitting pool, full-chunk immediate gains have 61,676 TREE
+and 64,730 FLAT candidate rows, across 4,063 eligible decisions and 1,208 episodes.
+At the declared threshold of 0.0001, 52.45% of TREE and 73.22% of FLAT confirmation
+effects are near zero. The largest 1% of absolute effects account for 26.47% and
+45.01% of summed absolute magnitude, respectively. Of the discovery-selected
+top-positive 1%, 90.28% (TREE) and 92.28% (FLAT) remain positive above that threshold
+on independent confirmation draws. These measurements support concentrated,
+partly repeatable effects; they do not establish a power law, router accuracy or
+closed-loop improvement. Concentration sums describe overlapping candidate
+comparisons and cannot be added as achievable policy improvements.
+
+Implementation verification: thirteen CPU tests cover raw signed gains, packet-cost
 normalization, independent-bank selection, constant/zero/negative-only cases,
 all-candidate inclusion, corrupt/incomplete inputs, episode split leakage and
-standalone rendering. Five existing label-data regression tests and 32 launcher/
-router-evaluation tests passed. Ruff and the unchanged teacher-diagram snapshot
-check passed. The synthetic HTML was inspected in headless Chromium with GPU
-rendering disabled; plots use SVG, with legible titles/axes and no WebGL dependency.
-No production label analysis, GPU inference or Slurm submission ran locally.
+standalone rendering, plus refresh integrity and preservation of original
+artifacts. Earlier regression checks covered five label-data tests and 32 launcher/
+router-evaluation tests. Plots use SVG with no WebGL dependency. Refreshing the
+copied report requires no GPU inference, Slurm submission or new label analysis.
+The refreshed real report was visually checked in headless Chromium. Thirteen
+browser assertions passed, covering log/linear switching, persistent selection,
+negative gain visibility, zero-bin handling, unchanged tail/scatter axes and
+preservation of embedded plot data. All four original artifact checksums still
+match the copied completion receipt. Ruff passed on the changed Python files.

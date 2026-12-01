@@ -33,7 +33,8 @@ def routing_protocol():
             "scope": "synthetic_full_route_diagnostic"}
 
 
-def test_all_seven_routes_match_actual_online_selection_and_global_uniform():
+@pytest.mark.parametrize("preference", [False, True])
+def test_all_seven_routes_match_actual_online_selection_and_global_uniform(preference):
     ev = evidence()
     clocks = torch.tensor([2., 10.])
     live = LiveIndexedArchive(ev.archive, 8, clocks)
@@ -43,8 +44,11 @@ def test_all_seven_routes_match_actual_online_selection_and_global_uniform():
     from stmem.evaluation.utility_router import record_columns
     current = columns_bank(record_columns(ev.current_records, 8), clocks, 8)
     models, protocol, seed = routers(), routing_protocol(), 42
+    if preference:
+        models = dict(zip(module.PREFERENCE_ROUTERS, models.values()))
+        protocol["methods"] = [*module.PREFERENCE_ROUTERS, "tree_random", "flat_random", "uniform"]
     contexts, methods = module.construct_routes(live, current, ev.text, clocks, models, protocol, seed)
-    assert set(methods) == set(module.METHODS)
+    assert set(methods) == set(protocol.get("methods", module.METHODS))
     for method, details in methods.items():
         context = contexts[details["context_id"]]
         assert context["token_count"] == 16
@@ -53,7 +57,8 @@ def test_all_seven_routes_match_actual_online_selection_and_global_uniform():
             expected = choose_records(ev, "UNIFORM", 16)
         else:
             reader, selection = method.split("_")
-            online = UtilityOnlineRouter(models.get(method, models[reader + "_packet"]),
+            default = reader + ("_preference" if preference else "_packet")
+            online = UtilityOnlineRouter(models.get(method, models[default]),
                                          reader=reader.upper(), budget=16, protocol=protocol,
                                          selection="random" if selection == "random" else "learned")
             expected = online.select(ev, seed=seed)
@@ -144,6 +149,35 @@ def test_invalid_original_verification_receipt_fails_before_source_bypass(tmp_pa
     validation_path.write_text("{}")
     with pytest.raises(ValueError, match="receipt changed"):
         module.verify_manifest(path)
+
+
+def test_preference_routes_bind_objectives_and_original_study(tmp_path, monkeypatch):
+    from stmem.training import utility_router_preferences
+
+    _, original, study, _ = prepared_manifest(tmp_path)
+    comparison = {"study": original["study"], "parent_runtime": original["parent_runtime"],
+                  "source": original["source"], "experiment_id": "matched-preference-fit",
+                  "protocol": {"fit": {"steps": 5000}}}
+    comparison_path = tmp_path / "comparison.json"
+    atomic_json(comparison, comparison_path)
+    monkeypatch.setattr(utility_router_preferences, "verify_manifest", lambda path: comparison)
+    entries = {}
+    for name, entry in zip(module.PREFERENCE_ROUTERS, original["routers"].values()):
+        entries[name] = {**entry, "reader": name.split("_")[0].upper(), "target": "packet",
+                         "objective": name.split("_")[1], "experiment_id": comparison["experiment_id"]}
+    reference = {"path": str(comparison_path), "sha256": file_sha256(comparison_path)}
+    manifest = module.build_manifest(original["study"]["path"], study, original["parent_runtime"],
+                                     entries, original["source"], preference_comparison=reference)
+    assert manifest["protocol"]["methods"] == [*module.PREFERENCE_ROUTERS, "tree_random", "flat_random", "uniform"]
+    assert all(value["target"] == "packet" for value in manifest["routers"].values())
+    changed = deepcopy(entries)
+    changed["flat_preference"]["objective"] = "regression"
+    with pytest.raises(ValueError, match="objective"):
+        module.build_manifest(original["study"]["path"], study, original["parent_runtime"],
+                              changed, original["source"], preference_comparison=reference)
+    with pytest.raises(ValueError, match="frozen fitting runtime"):
+        module.build_manifest(original["study"]["path"], study, original["parent_runtime"],
+                              entries, {**original["source"], "git": "newer"}, preference_comparison=reference)
 
 
 def test_complete_cpu_route_measurement_resume_report_and_corruption(indexed, tmp_path, monkeypatch):  # noqa: F811

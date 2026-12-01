@@ -671,3 +671,33 @@ Implementation validation uses explicitly synthetic CPU fixtures, including
 actual cached FM inference through all four fits and offline evaluation. No new
 real-data GPU results or Slurm submissions were produced during implementation;
 throughput and behavioral gains remain HPC measurements.
+
+## 20. 17 November implementation amendment: within-context preferences
+
+After the completed 160-episode comparisons showed no learned-router success
+advantage, use the existing S_STD95k expert-FM labels to audit **within-context**
+candidate contrasts. Global gain tails alone do not establish an actionable
+choice. Select candidate preferences using discovery measurements and report
+their independently measured confirmation effects, retaining tied and harmful
+contexts in primary evaluation denominators. This audit needs no model inference.
+
+Prepare four fresh matched fits: TREE/FLAT × signed-gain regression/pairwise
+preference. Both use the existing completed-packet full-chunk discovery targets,
+same initialization and lightweight MLP, same episode partitions and identical
+step-addressed candidate pairs. Use 5,000 candidate batches of 256 rows, with
+fixed final checkpoints and W&B training/development curves. A 0.0001 numerical
+gap tolerance suppresses arbitrary training preferences among near ties; it is
+not a claim of statistical confidence. Confirmation labels never define fitting
+pairs, weights or gradient targets. Single-candidate contexts remain evaluated
+even though they cannot form training pairs. All-tie preference batches skip the
+optimizer update, with counts reported separately from matched batch exposure.
+
+Compare complete budget-filling routes from the four fitted scorers against
+matched random packet controls and UNIFORM on the unchanged 128-state
+development panel before a new simulator campaign. Old fits and labels stay
+immutable; the new comparison owns its source and an explicit old-runtime
+adoption receipt. No extra student training, label generation, architecture
+changes, adaptation cycle or final-partition tuning is included.
+
+Commands, resource requests and validation scope are documented in
+[utility_router_preferences.md](docs/utility_router_preferences.md).

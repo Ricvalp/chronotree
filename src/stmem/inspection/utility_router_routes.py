@@ -34,6 +34,7 @@ from stmem.tracking import RunTracker
 SCHEMA = "utility_router_routes_v1"
 ROUTERS = ("tree_immediate", "tree_packet", "flat_immediate", "flat_packet")
 METHODS = (*ROUTERS, "tree_random", "flat_random", "uniform")
+PREFERENCE_ROUTERS = ("tree_regression", "tree_preference", "flat_regression", "flat_preference")
 METRICS = ("expert_full", "expert_prefix", "teacher_full", "teacher_prefix")
 
 
@@ -42,12 +43,28 @@ def seal_manifest(value):
     return {**body, "experiment_id": digest(body)}
 
 
-def build_manifest(study_path, study, parent_runtime, routers, source, workers=4, batch_size=32):
+def build_manifest(study_path, study, parent_runtime, routers, source, workers=4, batch_size=32,
+                   preference_comparison=None):
     """Adopt an already validated older pilot into a separately owned diagnostic."""
     study_path = Path(study_path).resolve()
     if read_json(study_path) != study:
         raise ValueError("Prepared study differs from the pinned pilot file")
-    if set(routers) != set(ROUTERS):
+    comparison = None
+    if preference_comparison is not None:
+        from stmem.training.utility_router_preferences import verify_manifest as verify_comparison
+
+        reference = preference_comparison
+        if file_sha256(reference["path"]) != reference["sha256"]:
+            raise ValueError("Preference comparison manifest changed")
+        comparison = verify_comparison(reference["path"])
+        if (comparison["study"]["path"] != str(study_path)
+                or comparison["study"]["sha256"] != file_sha256(study_path)
+                or comparison["study"]["experiment_id"] != study["experiment_id"]
+                or comparison["source"] != source
+                or comparison["parent_runtime"] != parent_runtime):
+            raise ValueError("Preference routes must retain the adopted study and frozen fitting runtime")
+    router_names = PREFERENCE_ROUTERS if comparison is not None else ROUTERS
+    if set(routers) != set(router_names):
         raise ValueError("Complete-route diagnostic requires all four frozen routers")
     if not isinstance(workers, int) or not isinstance(batch_size, int) or workers < 1 or batch_size < 1:
         raise ValueError("Worker and batch counts must be positive integers")
@@ -62,17 +79,23 @@ def build_manifest(study_path, study, parent_runtime, routers, source, workers=4
         raise ValueError("Complete-route diagnostic must use all 128 fixed development states")
     normalized = {}
     for name, entry in routers.items():
-        reader, target = name.split("_")
+        reader, credit = name.split("_")
+        target = "packet" if comparison is not None else credit
         path = Path(entry.get("checkpoint", entry.get("path", ""))).resolve()
         if (entry["reader"].upper() != reader.upper() or entry["target"] != target
                 or file_sha256(path) != entry["sha256"]):
             raise ValueError("Router checkpoint identity or declared reader/target changed")
+        if comparison is not None and (entry.get("objective") != credit
+                or entry.get("experiment_id") != comparison["experiment_id"]
+                or entry["step"] != comparison["protocol"]["fit"]["steps"]):
+            raise ValueError("Preference router objective, comparison identity or endpoint differs")
         normalized[name] = {**entry, "checkpoint": str(path), "reader": reader.upper()}
     protocol.update(seed=stable_seed(protocol["seed"], "complete_routes_v1"),
                     discovery_draws=4, confirmation_draws=4, workers=workers, batch_size=batch_size,
                     scope="fixed_development_full_route_diagnostic",
                     route_distribution="complete_learned_or_gain_blind_routes",
-                    methods=list(METHODS), fresh_draw_namespace="complete_routes_v1",
+                    methods=[*router_names, "tree_random", "flat_random", "uniform"],
+                    fresh_draw_namespace="complete_routes_v1",
                     confirmation_status="fresh_draws_on_development_states_not_reserved_final_episodes")
     manifest = seal_manifest({
         "schema": SCHEMA, "source": deepcopy(source),
@@ -84,6 +107,7 @@ def build_manifest(study_path, study, parent_runtime, routers, source, workers=4
         "states": states, "routers": normalized, "protocol": protocol,
         "not_closed_loop_success": True,
         "note": "All complete routes are fixed before fresh expert FM draws; reserved final episodes remain unused.",
+        **({"preference_comparison": deepcopy(preference_comparison)} if comparison is not None else {}),
     })
     _validate_parent_receipt(manifest)
     return manifest
@@ -129,7 +153,7 @@ def verify_manifest(path, *, verify_source=True, verify_dependencies=True):
         raise ValueError("Adopted pilot identity differs")
     expected = build_manifest(parent["path"], study, manifest["parent_runtime"], manifest["routers"],
                               manifest["source"], manifest["protocol"]["workers"],
-                              manifest["protocol"]["batch_size"])
+                              manifest["protocol"]["batch_size"], manifest.get("preference_comparison"))
     if expected != manifest:
         raise ValueError("Diagnostic inputs or protocol differ from the adopted pilot")
     return manifest
@@ -167,7 +191,7 @@ class CachedRouteArchive:
 def construct_routes(live, current, text, clocks, routers, protocol, seed):
     """Exact online bounded-candidate packet controller, including random draws."""
     contexts, methods = {}, {}
-    for method in METHODS:
+    for method in protocol.get("methods", METHODS):
         # A live replan starts a fresh IndexedArchive. Sharing immutable payload
         # must not give later selectors another controller's lazy ordering work.
         live.archive._order_cache.clear()
@@ -230,9 +254,12 @@ def _load_routers(manifest, device):
                                           expected_student_sha256=manifest["student"]["sha256"],
                                           expected_teacher_sha256=manifest["dependencies"]["teacher_sha256"],
                                           expected_reader=entry["reader"])
+        expected_study = entry.get("experiment_id", manifest["study"]["experiment_id"])
         if (state["target"] != entry["target"] or state["step"] != entry["step"]
-                or state["study"]["experiment_id"] != manifest["study"]["experiment_id"]):
+                or state["study"]["experiment_id"] != expected_study):
             raise ValueError("Frozen router target, endpoint or pilot identity differs")
+        if "objective" in entry and state["protocol"]["fit"].get("objective") != entry["objective"]:
+            raise ValueError("Frozen router preference/regression objective differs")
         for key in ("budget", "execute_targets", "flow_steps", "candidate_limit", "packet_max_cost", "controller"):
             if state["utility_protocol"].get(key) != manifest["protocol"].get(key):
                 raise ValueError(f"Router online protocol differs at {key}")
@@ -259,7 +286,7 @@ def read_state(root, manifest, state):
             or record.get("state") != state
             or digest({k: v for k, v in record.items() if k != "state_sha256"}) != record.get("state_sha256")):
         raise ValueError("Route state identity or sealed content changed")
-    if set(record["methods"]) != set(METHODS):
+    if set(record["methods"]) != set(manifest["protocol"].get("methods", METHODS)):
         raise ValueError("Route state is missing matched selectors")
     protocol = manifest["protocol"]
     draws = draw_plan(protocol["seed"], state["task"], state["episode_id"], state["decision_index"],
@@ -470,13 +497,15 @@ def report_verified(manifest, output, *, manifest_sha256):
                 rows = [row for row in record["rows"] if row["context_id"] == details["context_id"] and row["bank"] == bank]
                 states.append({**state, "method": method, "bank": bank,
                                **{metric: float(np.mean([row[metric] for row in rows])) for metric in METRICS}})
-    pairs = [(method, reader + "_random") for reader in ("tree", "flat")
-             for method in (reader + "_immediate", reader + "_packet")]
-    pairs += [(reader + "_packet", reader + "_immediate") for reader in ("tree", "flat")]
-    pairs += [(method, "uniform") for method in METHODS if method != "uniform"]
+    methods = manifest["protocol"].get("methods", METHODS)
+    credits = ("regression", "preference") if "preference_comparison" in manifest else ("immediate", "packet")
+    pairs = [(reader + "_" + credit, reader + "_random") for reader in ("tree", "flat")
+             for credit in credits]
+    pairs += [(reader + "_" + credits[1], reader + "_" + credits[0]) for reader in ("tree", "flat")]
+    pairs += [(method, "uniform") for method in methods if method != "uniform"]
     summaries, comparisons = {}, {}
     for bank in ("discovery", "confirmation"):
-        for method in METHODS:
+        for method in methods:
             rows = [row for row in states if row["method"] == method and row["bank"] == bank]
             summaries[f"{bank}/{method}"] = {metric: episode_bootstrap(rows, metric) for metric in METRICS}
         lookup = {(row["state_id"], row["method"]): row for row in states if row["bank"] == bank}
@@ -490,7 +519,7 @@ def report_verified(manifest, output, *, manifest_sha256):
     cost_fields = ("selection_seconds", "candidates_scored", "scorer_calls", "index_rows_scanned",
                    "descendant_supports_examined", "feature_records_fetched", "scoring_transfer_bytes")
     costs_summary = {method: {field: episode_bootstrap([r for r in costs if r["method"] == method], field)
-                             for field in cost_fields} for method in METHODS}
+                             for field in cost_fields} for method in methods}
     summary = {**inventory, "manifest_sha256": manifest_sha256, "methods": summaries,
                "paired_comparisons": comparisons, "routing_costs": costs_summary,
                "state_metrics": states, "routing_cost_rows": costs,
@@ -507,7 +536,7 @@ def report_verified(manifest, output, *, manifest_sha256):
              f"Student: {manifest['student']['name']} at {manifest['student']['step']:,} steps. "
              f"States: {len(manifest['states'])}; budget: {manifest['protocol']['budget']}; "
              f"executed-target prefix: {manifest['protocol']['execute_targets']}.", "",
-             "Four learned packet controllers (TREE/FLAT × immediate/packet credit) are compared with two "
+             f"Four learned packet controllers (TREE/FLAT × {'/'.join(credits)}) are compared with two "
              "matched random packet controllers and the global UNIFORM heap. Random uses the same bounded "
              "candidate proposal protocol. UNIFORM considers all eligible frontier nodes.", "",
              "## Fresh confirmation draws", "", "Positive paired gains mean lower final-context expert FM loss. "

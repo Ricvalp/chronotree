@@ -326,6 +326,10 @@ keep the main checkout at that source revision until all evaluations finish.
 For the complementary CPU-only analysis of all individual candidate gains in the
 existing label dataset, see [refinement gain distributions](utility_gain_distribution.md).
 
+For the subsequent within-context audit and controlled regression/preference
+comparison on the same completed labels, see
+[utility router preferences](utility_router_preferences.md).
+
 ## 4. Check complete router allocations offline
 
 The fitting job's offline scores evaluate individual candidate decisions on

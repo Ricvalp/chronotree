@@ -359,7 +359,7 @@ def predict(router, query, candidate, batch_size):
 
 
 @torch.inference_mode()
-def fit_metrics(router, tensors, table, target, scale, batch_size):
+def fit_metrics(router, tensors, table, target, scale, batch_size, *, preference=None):
     predictions = predict(router, tensors["query"], tensors["candidate"], batch_size)
     target_name = _target_name(target)
     raw_predictions = predictions.cpu().numpy() * scale
@@ -367,12 +367,15 @@ def fit_metrics(router, tensors, table, target, scale, batch_size):
     for split in ("fit", "development"):
         ids = torch.as_tensor(table[split + "_ids"], device=predictions.device)
         expected = tensors[f"discovery_{target_name}_gain"][ids] / scale
-        result[f"{split}/gain_loss"] = float(F.smooth_l1_loss(predictions[ids], expected).cpu())
+        if preference is None or preference.objective == "regression":
+            result[f"{split}/gain_loss"] = float(F.smooth_l1_loss(predictions[ids], expected).cpu())
         prefix = "training" if split == "fit" else "development"
         rows = context_choice_rows(raw_predictions, table, target, split)
         for name, value in choice_summary(rows).items():
             if value is not None:
                 result[f"{prefix}/{name}"] = value
+    if preference is not None:
+        result.update(preference.metrics(predictions.cpu().numpy(), table))
     return result
 
 
@@ -391,6 +394,7 @@ def _checkpoint_state(router, optimizer, study, table, identity, cfg, scale, ste
                            "dependencies": {"compact": study["student"]["sha256"],
                                               "teacher": study["dependencies"]["teacher_sha256"]},
                            "objective": "expert_full_h16_fm", "credit_target": identity["target"],
+                           "fit_objective": study["protocol"].get("fit", {}).get("objective", "regression"),
                            "experiment_id": study["experiment_id"]}}
 
 
@@ -423,13 +427,25 @@ def load_utility_router(path, *, device="cpu", expected_student_sha256=None,
         raise ValueError("Utility router checkpoint has inconsistent provenance")
     if not math.isfinite(state["target_scale"]) or state["target_scale"] <= 0:
         raise ValueError("Invalid utility target scale")
+    if "preference_comparison" in state["protocol"]:
+        from stmem.training.utility_router_preferences import OBJECTIVES, SAMPLER
+        comparison = state["protocol"]["preference_comparison"]
+        objective = state["protocol"].get("fit", {}).get("objective")
+        margin = comparison.get("margin", float("nan"))
+        if (objective not in OBJECTIVES or comparison.get("sampler") != SAMPLER
+                or state["provenance"].get("fit_objective") != objective
+                or identity["target"] != "packet" or not math.isfinite(margin) or margin < 0
+                or (objective == "preference" and state["target_scale"] != 1.)
+                or state.get("step_semantics") != "matched_candidate_batch_attempts"):
+            raise ValueError("Utility preference checkpoint objective or pair protocol changed")
     router = build_scorer(width, key_width=int(state["protocol"].get("key_width", 128))).to(device)
     router.load_state_dict(state["model"], strict=True)
     router.eval().requires_grad_(False)
     return router, state
 
 
-def train(study_path, output, *, reader, target, resume=False, device="auto", stop_file=None, max_hours=None):
+def train(study_path, output, *, reader, target, resume=False, device="auto", stop_file=None,
+          max_hours=None, table_loader=None):
     reader = normalize_reader(reader)
     _target_name(target)
     if int(os.environ.get("WORLD_SIZE", "1")) != 1:
@@ -439,14 +455,20 @@ def train(study_path, output, *, reader, target, resume=False, device="auto", st
     with (output / ".fit.lock").open("a+") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return _train_locked(study_path, output, reader=reader, target=target, resume=resume,
-                             device=device, stop_file=stop_file, max_hours=max_hours)
+                             device=device, stop_file=stop_file, max_hours=max_hours, table_loader=table_loader)
 
 
-def _train_locked(study_path, output, *, reader, target, resume, device, stop_file, max_hours):
+def _train_locked(study_path, output, *, reader, target, resume, device, stop_file, max_hours, table_loader=None):
     from stmem.memory.utility_routing import build_scorer
 
-    study, table = load_table(study_path, reader)
+    study, table = (table_loader or load_table)(study_path, reader)
     options = fit_options(study)
+    preference = None
+    if "preference_comparison" in study["protocol"]:
+        from stmem.training.utility_router_preferences import PairwiseFit
+        if target != "packet":
+            raise ValueError("Preference comparison uses completed-packet labels only")
+        preference = PairwiseFit(study, table)
     identity = _identity(study, table, reader, target)
     cfg = _config(study, reader, output)
     if max_hours is not None and (not math.isfinite(max_hours) or max_hours <= 0):
@@ -459,8 +481,10 @@ def _train_locked(study_path, output, *, reader, target, resume, device, stop_fi
     target_name = _target_name(target)
     train_ids = table["fit_ids"]
     raw_gain = table[f"discovery_{target_name}_gain"]
-    scale = max(float(torch.from_numpy(raw_gain[train_ids]).abs().median()), 1e-6)
+    scale = (1. if preference is not None and preference.objective == "preference" else
+             max(float(torch.from_numpy(raw_gain[train_ids]).abs().median()), 1e-6))
     start = 0
+    optimizer_updates = 0
     last = output / "last.pt"
     if (output / "identity.json").exists() and json.loads((output / "identity.json").read_text()) != identity:
         raise ValueError("Utility fit directory belongs to a different label/policy/target identity")
@@ -473,6 +497,7 @@ def _train_locked(study_path, output, *, reader, target, resume, device, stop_fi
         router.load_state_dict(old["model"])
         optimizer.load_state_dict(old["optimizer"])
         start = int(old["step"])
+        optimizer_updates = int(old.get("fit_optimizer_updates", start))
         restore_rng(old["rng_by_rank"][0])
     elif not resume and (last.exists() or (output / "identity.json").exists()):
         raise FileExistsError("Utility fit already exists; use --resume with unchanged study/options")
@@ -495,9 +520,15 @@ def _train_locked(study_path, output, *, reader, target, resume, device, stop_fi
                 "router_parameters": sum(p.numel() for p in router.parameters()), "device": device,
                 "diagnostic": "95k development pilot" if study["student"]["step"] != study["student"].get("primary_endpoint")
                 else "fixed endpoint router development; no reserved confirmation selection"}
+    if preference is not None:
+        metadata.update(preference.metadata,
+                        step_semantics="matched candidate batches; all-tie preference batches skip optimizer")
+    run_name = f"{study['student']['name']}-{reader.lower()}-{target}"
+    if preference is not None:
+        run_name += f"-{preference.objective}"
     started = time.perf_counter()
     with _stop_signals() as signals, _router_project(), RunTracker(
-        cfg, output, job_type="utility_router", name=f"{study['student']['name']}-{reader.lower()}-{target}",
+        cfg, output, job_type="utility_router", name=run_name,
         metadata=metadata, resume=resume,
     ) as tracker:
         def publish(row, step):
@@ -506,35 +537,52 @@ def _train_locked(study_path, output, *, reader, target, resume, device, stop_fi
             print(json.dumps(row, allow_nan=False), flush=True)
             tracker.log(row, step=step)
 
-        initial = fit_metrics(router, tensors, table, target, scale, options["evaluation_batch"])
+        initial = fit_metrics(router, tensors, table, target, scale, options["evaluation_batch"],
+                              preference=preference)
         publish({"step": start, "target_scale_training_only": scale, **initial}, start)
         for step in range(start, options["steps"]):
             iteration_start = time.perf_counter()
             router.train()
-            ids = torch.as_tensor(train_ids[torch.randint(len(train_ids), (options["batch"],)).numpy()], device=device)
+            ids = (preference.sample(options["batch"], step).to(device) if preference is not None else
+                   torch.as_tensor(train_ids[torch.randint(len(train_ids), (options["batch"],)).numpy()], device=device))
             prediction = router(tensors["query"][ids], tensors["candidate"][ids])
-            loss = F.smooth_l1_loss(prediction, target_gain[ids] / scale)
+            details, update = {}, True
+            if preference is None:
+                loss = F.smooth_l1_loss(prediction, target_gain[ids] / scale)
+            else:
+                loss, details, update = preference.loss(prediction, target_gain[ids], scale)
             if not bool(torch.isfinite(loss)):
-                raise FloatingPointError("Nonfinite utility router regression loss")
+                raise FloatingPointError("Nonfinite utility router fitting loss")
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             grad_norm = torch.nn.utils.clip_grad_norm_(router.parameters(), options["grad_clip"], error_if_nonfinite=True)
-            optimizer.step()
+            if update:
+                optimizer.step()
+                optimizer_updates += 1
             current = step + 1
             stop = bool(signals or (stop_file and Path(stop_file).exists())
                         or (max_hours is not None and time.perf_counter() - started >= max_hours * 3600))
             evaluation_due = current % options["eval_every"] == 0 or current == options["steps"] or stop
             if current == start + 1 or current % options["log_every"] == 0 or evaluation_due:
-                row = {"step": current, "training/gain_loss": float(loss.detach().cpu()),
+                loss_name = ("preference_loss" if preference is not None and
+                             preference.objective == "preference" else "gain_loss")
+                row = {"step": current, f"training/{loss_name}": float(loss.detach().cpu()),
                        "training/gradient_norm": float(grad_norm.detach().cpu()),
                        "training/step_seconds": time.perf_counter() - iteration_start,
                        "training/learning_rate": optimizer.param_groups[0]["lr"],
-                       "training/examples_this_allocation": (current - start) * options["batch"]}
+                       "training/examples_this_allocation": (current - start) * options["batch"], **details}
+                if preference is not None:
+                    row["training/optimizer_update_performed"] = int(update)
+                    row["training/optimizer_updates_total"] = optimizer_updates
                 if evaluation_due:
-                    row.update(fit_metrics(router, tensors, table, target, scale, options["evaluation_batch"]))
+                    row.update(fit_metrics(router, tensors, table, target, scale, options["evaluation_batch"],
+                                           preference=preference))
                 publish(row, current)
             if current % options["checkpoint_every"] == 0 or current == options["steps"] or stop:
                 state = _checkpoint_state(router, optimizer, study, table, identity, cfg, scale, current, tracker, environment)
+                if preference is not None:
+                    state.update(fit_optimizer_updates=optimizer_updates,
+                                 step_semantics="matched_candidate_batch_attempts")
                 atomic_save(state, last)
                 if current % options["checkpoint_every"] == 0 or current == options["steps"]:
                     atomic_copy(last, output / f"step_{current:08d}.pt", immutable=True)
@@ -552,12 +600,16 @@ def _train_locked(study_path, output, *, reader, target, resume, device, stop_fi
     return 0
 
 
-def evaluate(study_path, output, *, reader, target, checkpoint=None, device="auto"):
+def evaluate(study_path, output, *, reader, target, checkpoint=None, device="auto", table_loader=None):
     reader = normalize_reader(reader)
     _target_name(target)
     output = Path(output).resolve()
     checkpoint = Path(checkpoint or output / "last.pt").resolve()
-    study, table = load_table(study_path, reader)
+    study, table = (table_loader or load_table)(study_path, reader)
+    preference = None
+    if "preference_comparison" in study["protocol"]:
+        from stmem.training.utility_router_preferences import PairwiseFit
+        preference = PairwiseFit(study, table)
     identity = _identity(study, table, reader, target)
     device = _device(device)
     router, state = load_utility_router(checkpoint, device=device,
@@ -574,8 +626,11 @@ def evaluate(study_path, output, *, reader, target, checkpoint=None, device="aut
         raise ValueError("Utility evaluation directory belongs to a different router; use a new output directory")
     atomic_json(evaluation_identity, identity_path)
     cfg = _config(study, reader, output)
+    run_name = f"utility-{study['student']['name']}-{reader.lower()}-{target}"
+    if preference is not None:
+        run_name += f"-{preference.objective}"
     with _router_project(), RunTracker(cfg, destination, job_type="evaluation",
-                                      name=f"utility-{study['student']['name']}-{reader.lower()}-{target}",
+                                      name=run_name,
                                       metadata={**evaluation_identity, "scope": "offline development, not robot success"},
                                       resume=(destination / "tracking.json").exists()) as tracker:
         query = torch.as_tensor(table["query"], device=device, dtype=torch.float32)
@@ -589,7 +644,14 @@ def evaluate(study_path, output, *, reader, target, checkpoint=None, device="aut
                    "metrics": choice_summary(rows),
                    "selected_minus_random_packet_gain_interval": paired_episode_interval(
                        rows, "selected_minus_random_packet_gain", seed=int(study["protocol"]["seed"]))}
+        if preference is not None:
+            summary.update(objective=preference.objective, pair_fitting=preference.metadata,
+                           preference_metrics=preference.metrics(scores / state["target_scale"], table),
+                           development_subgroups=preference.subgroup_metrics(rows, table),
+                           final_checkpoint_selection="fixed_step_not_confirmation_best")
         atomic_json(rows, destination / "choices.json")
+        if preference is not None:
+            summary["choices_sha256"] = file_sha256(destination / "choices.json")
         atomic_json(summary, destination / "summary.json")
         tracker.log({f"development/{key}": value for key, value in summary["metrics"].items() if value is not None}, step=state["step"])
         tracker.summary({"status": "complete", "router_step": state["step"], **summary["metrics"]})

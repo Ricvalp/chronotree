@@ -257,7 +257,7 @@ def plots(discovery, confirmation, epsilon):
                                  type="bar", opacity=.65, width=float(bins[1]-bins[0])))
         panels.append({"data": traces, "layout": {"title": label, "barmode": "overlay",
             "xaxis": {"title": "Signed gain (positive = lower expert FM loss)"},
-            "yaxis": {"title": "Fraction of all candidate refinements"}}})
+            "yaxis": {"title": "Fraction of all candidates in bin (not density)"}}})
     traces = []
     for name, values in zip(BANKS, (d, c)):
         values = np.sort(values)
@@ -353,6 +353,7 @@ def render_html(payloads, summary, path):
     data = json.dumps(payloads, allow_nan=False).replace("</", "<\\/")
     controls = "".join(f'<label>{html.escape(name)} <select id="{name}"></select></label>'
                        for name in ("partition", "reader", "horizon", "refinement", "units"))
+    controls += '<label>Histogram y-axis <select id="histogram-scale"><option value="linear">Linear</option><option value="log">Log</option></select></label>'
     chart_nodes = "".join(f'<div id="plot{i}" class="plot"></div>' for i in range(6))
     source = html.escape(summary["dataset_sha256"])
     study = html.escape(summary["study_id"])
@@ -362,6 +363,7 @@ def render_html(payloads, summary, path):
 <h1>Individual refinement effects</h1>
 <p>Positive gain means reduced expert flow-matching loss; negative gain means worse prediction. These are paired loss differences, not generated-action changes or success rates. Both noise banks average the same candidate across their own draws.</p>
 <p>All candidate rows are included in distributions and statistics. Related candidates, contexts and frames are correlated; no independent-sample confidence interval is claimed. Fit/development and TREE/FLAT remain separate. The log/log tail is descriptive: a straight-looking segment does not establish a power law.</p>
+<p>Histogram x is signed gain in the selected units; y is the fraction of all candidates in each bin, not a probability density. The near-zero panel shows a smaller x range with the same all-candidate denominator. Log y reveals rare bins; zero-frequency bins have no finite log position and are hidden without adding a pseudocount. The tail CCDF remains log/log and the other plots keep their own axes.</p>
 <p>The current router fits <b>total, full-chunk discovery gain</b> (with a training-fitted scalar normalization). Per-token and executed-prefix views are additional diagnostics. Immediate = first +1-token move; packet = completed recorded-cost refinement.</p>
 """ + "<p>Study: <code>" + study + "</code>; student step " + str(summary["student_step"]) + ".</p>" + controls + """<p id="counts"></p><div class="grid">""" + chart_nodes + """</div>
 <h2>Exact descriptive statistics and discovery-selected tail checks</h2>
@@ -371,9 +373,21 @@ def render_html(payloads, summary, path):
 const controls=['partition','reader','horizon','refinement','units'];
 const keys=Object.keys(views);const options=controls.map((_,i)=>[...new Set(keys.map(k=>k.split('/')[i]))]);
 controls.forEach((name,i)=>{const e=document.getElementById(name);options[i].forEach(v=>{let o=document.createElement('option');o.value=v;o.textContent=v==='first'?'immediate':v;e.appendChild(o)});e.onchange=render;});
+document.getElementById('histogram-scale').onchange=render;
+function displayPanel(panel,index,scale){
+  // Plotly may mutate inputs; copy nested arrays/layout before each render.
+  const copy=JSON.parse(JSON.stringify(panel));
+  if(index<2){
+    copy.layout.xaxis={...copy.layout.xaxis,type:'linear'};
+    copy.layout.yaxis={...copy.layout.yaxis,type:scale,autorange:true,title:{text:'Fraction of all candidates in bin (not density)'}};
+    delete copy.layout.yaxis.range;
+    if(scale==='log')copy.data=copy.data.map(trace=>({...trace,y:trace.y.map(value=>value>0?value:null)}));
+  }
+  return copy;
+}
 function render(){let key=controls.map(k=>document.getElementById(k).value).join('/');let v=views[key];if(!v){document.getElementById('counts').textContent='No feasible candidate contexts for this selection.';for(let i=0;i<6;i++)Plotly.purge('plot'+i);document.getElementById('stats').textContent='';return;}
 let c=v.summary.counts;document.getElementById('counts').textContent=`${c.candidates.toLocaleString()} candidates; ${c.contexts} contexts; ${c.states} decisions; ${c.episodes} task/episode pairs; ${c.tasks} tasks. Epsilon=${v.summary.epsilon}.`;
-v.plots.forEach((p,i)=>Plotly.react('plot'+i,p.data,{...p.layout,margin:{l:75,r:20,t:100,b:70},legend:{orientation:'h',x:0,y:1.02,xanchor:'left',yanchor:'bottom'},template:'plotly_white'},{responsive:true,displaylogo:false,toImageButtonOptions:{format:'svg',filename:key.replaceAll('/','_')+'_'+i}}));document.getElementById('stats').textContent=JSON.stringify(v.summary,null,2);}
+v.plots.forEach((original,i)=>{const p=displayPanel(original,i,document.getElementById('histogram-scale').value);Plotly.react('plot'+i,p.data,{...p.layout,margin:{l:75,r:20,t:100,b:70},legend:{orientation:'h',x:0,y:1.02,xanchor:'left',yanchor:'bottom'},template:'plotly_white'},{responsive:true,displaylogo:false,toImageButtonOptions:{format:'svg',filename:key.replaceAll('/','_')+'_'+i}});});document.getElementById('stats').textContent=JSON.stringify(v.summary,null,2);}
 render();</script></body></html>"""
     path.write_text(document)
 
@@ -441,14 +455,80 @@ def run(labels, output, *, epsilon=1e-4):
             "groups": len(groups), "planned_states": len(identity["states"]), "elapsed_seconds": time.perf_counter()-started}
 
 
+def rerender(report, html_output):
+    """Refresh only the HTML controls of a verified copied report.
+
+    Its embedded JSON is decoded as data, never evaluated as JavaScript. The
+    original index, summary, candidate table and completion receipt are retained.
+    """
+    report, html_output = Path(report).resolve(), Path(html_output).resolve()
+    provenance = html_output.with_suffix(html_output.suffix + ".provenance.json")
+    if html_output.suffix.lower() != ".html":
+        raise ValueError("Rendered output must have an .html suffix")
+    if html_output.exists() or provenance.exists():
+        raise FileExistsError("Choose a new HTML filename; original report artifacts remain immutable")
+    _plotly_js()
+    receipt_path = report / "complete.json"
+    receipt = json.loads(receipt_path.read_text())
+    expected = {"summary.json", "index.html", "report.md", "candidates.csv.gz"}
+    if (receipt.get("schema") != SCHEMA or receipt.get("status") != "complete"
+            or set(receipt.get("artifacts", {})) != expected):
+        raise ValueError("Expected a complete gain-distribution report receipt")
+    for name, sha in receipt["artifacts"].items():
+        if file_sha256(report / name) != sha:
+            raise ValueError(f"Copied report artifact checksum differs: {name}")
+    summary = json.loads((report / "summary.json").read_text())
+    if (summary.get("schema") != SCHEMA or summary.get("status") != "complete"
+            or digest(summary) != receipt.get("summary_digest")
+            or summary.get("dataset_sha256") != receipt.get("dataset_sha256")
+            or summary.get("candidate_csv_sha256") != receipt["artifacts"]["candidates.csv.gz"]):
+        raise ValueError("Report summary does not match its completion receipt")
+    document = (report / "index.html").read_text()
+    marker = "<script>const views="
+    if document.count(marker) != 1:
+        raise ValueError("Expected one embedded distribution payload")
+    start = document.index(marker) + len(marker)
+    payloads, end = json.JSONDecoder().raw_decode(document, start)
+    if not document[end:].startswith(";\nconst controls="):
+        raise ValueError("Embedded distribution payload has an unexpected boundary")
+    if not isinstance(payloads, dict) or set(payloads) != set(summary["views"]):
+        raise ValueError("HTML views differ from the verified summary")
+    for key, payload in payloads.items():
+        expected_summary = {k: v for k, v in summary["views"][key].items() if k != "per_task"}
+        if payload.get("summary") != expected_summary or len(payload.get("plots", [])) != 6:
+            raise ValueError("Embedded plot summary differs from the verified report")
+    html_output.parent.mkdir(parents=True, exist_ok=True)
+    render_html(payloads, summary, html_output)
+    record = {"schema": "utility_gain_distribution_render_v1", "status": "complete",
+        "source_report": str(report), "source_receipt_sha256": file_sha256(receipt_path),
+        "source_artifacts": receipt["artifacts"], "dataset_sha256": summary["dataset_sha256"],
+        "source_summary_digest": receipt["summary_digest"], "embedded_payload_sha256": digest(payloads),
+        "html": str(html_output), "html_sha256": file_sha256(html_output),
+        "render_source_sha256": file_sha256(Path(__file__)),
+        "scope": "HTML controls only; original statistics, bins, candidates and receipts unchanged"}
+    atomic_json(record, provenance)
+    return {"status": "complete", "html": str(html_output), "provenance": str(provenance),
+            "dataset_sha256": summary["dataset_sha256"]}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--labels", type=Path, required=True, help="Existing complete expert-FM pilot labels directory")
-    parser.add_argument("--output", type=Path, required=True, help="Fresh analysis directory outside labels")
-    parser.add_argument("--epsilon", type=float, default=1e-4,
-                        help="Explicit descriptive near-zero threshold in displayed gain units (default 0.0001)")
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--labels", type=Path, help="Existing complete expert-FM pilot labels directory")
+    inputs.add_argument("--report", type=Path, help="Copied complete distribution report; refresh HTML without raw labels")
+    parser.add_argument("--output", type=Path, help="Fresh analysis directory outside labels (with --labels)")
+    parser.add_argument("--html-output", type=Path, help="New .html filename (with --report); original report is preserved")
+    parser.add_argument("--epsilon", type=float,
+                        help="Descriptive near-zero threshold with --labels (default 0.0001); fixed when refreshing a report")
     args = parser.parse_args(argv)
-    result = run(args.labels, args.output, epsilon=args.epsilon)
+    if args.labels:
+        if args.output is None or args.html_output is not None:
+            parser.error("--labels requires --output and cannot use --html-output")
+        result = run(args.labels, args.output, epsilon=1e-4 if args.epsilon is None else args.epsilon)
+    else:
+        if args.html_output is None or args.output is not None or args.epsilon is not None:
+            parser.error("--report requires --html-output and cannot change --output or --epsilon")
+        result = rerender(args.report, args.html_output)
     print(json.dumps(result, indent=2, allow_nan=False))
     return 0
 

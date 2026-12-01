@@ -1,5 +1,34 @@
 # Implementation decisions — 17 October 2026
 
+## 17 November: isolate within-context preference fitting
+
+The copied real S_STD95k distribution report enables a CPU audit of equal-cost
+alternatives within fixed routing contexts. The audit uses discovery-selected
+choices and independent confirmation outcomes; tied/all-negative contexts stay
+in primary denominators. On the 128-state development panel, packet choice beats
+uniform random candidate selection in confirmation loss for both readers, with
+episode intervals above zero. This is evidence for available offline utility,
+not successful prediction by a router or improved simulator success.
+
+Add a fresh TREE/FLAT × regression/preference comparison on existing packet
+labels. Both objectives use exactly the same label-blind within-context pairs
+and model initialization. A step-addressed sampler makes evaluation RNG and
+resumption irrelevant to exposure. Preference uses signed pair ordering, with
+an explicit numerical tolerance of 0.0001; no confidence claim or use of
+confirmation labels for fitting. A separately named regression arm controls for
+the changed sampling distribution relative to the earlier pilot.
+
+The comparison records old-runtime verification and freezes the new committed
+source; it does not mutate old manifests or bypass their source checks.
+Existing full-route measurement code now also accepts the four explicit
+regression/preference method names and compares them against matched controls.
+The same causal controller, exact coverage, budget and read-time features are
+used. No teacher architecture or tensor shape changes are involved.
+
+The real CPU audit ran locally from the hash-verified export. Router fitting,
+full-route GPU inference and Slurm submission remain unrun locally. See
+[the runnable workflow](utility_router_preferences.md).
+
 ## 16 November: expand router validation and inspect candidate-gain tails
 
 At the user's request, expand the S_STD95k router comparison to ten official

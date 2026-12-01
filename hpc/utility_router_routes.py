@@ -70,6 +70,8 @@ def diagnostic_manifest(pilot_path, pilot, study, routers, code_root, generated,
 
 
 def render_plan(args, repo, site, generated):
+    if getattr(args, "preference_name", None):
+        return render_preference_plan(args, repo, site, generated)
     pilot_path = repo / "hpc/generated" / args.pilot_name / "plan.json"
     if not pilot_path.is_file():
         raise ValueError(f"Completed pilot plan is missing: {pilot_path}")
@@ -111,6 +113,60 @@ def render_plan(args, repo, site, generated):
             "launch_options": {key: getattr(args, key) for key in (
                 "pilot_name", "workers", "max_concurrent", "batch_size", "partition", "gpu_type", "walltime", "exclude")},
             "scope": "Frozen development states and full memory routes; no simulator success or final-partition claim"}
+
+
+def render_preference_plan(args, repo, site, generated):
+    """Keep all four fits and this follow-up in the same immutable new runtime."""
+    from hpc.utility_router_preferences import validate_plan as validate_fitting_plan, verified_fits
+
+    fit_plan_path = repo / "hpc/generated" / args.preference_name / "plan.json"
+    fit_plan = read_json(fit_plan_path)
+    validate_fitting_plan(fit_plan)
+    fits = verified_fits(fit_plan)
+    comparison_path = Path(fit_plan["manifest"])
+    comparison = read_json(comparison_path)
+    study = read_json(comparison["study"]["path"])
+    code_root, python = Path(fit_plan["code_root"]), fit_plan["python"]
+    routers = {name: {key: entry[key] for key in (
+        "checkpoint", "sha256", "reader", "objective", "step", "target", "experiment_id")}
+        for name, entry in fits.items()}
+    prepared = {"study_path": comparison["study"]["path"], "study": study,
+        "parent_runtime": comparison["parent_runtime"], "routers": routers,
+        "source": comparison["source"], "workers": args.workers, "batch_size": args.batch_size,
+        "preference_comparison": {"path": str(comparison_path), "sha256": sha256(comparison_path)}}
+    command = ("import json,sys; from stmem.inspection.utility_router_routes import build_manifest; "
+               "print(json.dumps(build_manifest(**json.load(sys.stdin))))")
+    result = subprocess.run([python, "-c", command], input=json.dumps(prepared), capture_output=True,
+                            text=True, check=True, cwd=code_root, env=runtime_environment(code_root, cpu=True))
+    manifest = json.loads(result.stdout)
+    output = repo / "runs" / args.name
+    manifest_path = output / "manifest.json"
+    immutable_json(manifest_path, manifest)
+    inputs = {str(path): sha256(path) for path in (
+        manifest_path, fit_plan_path, comparison_path, Path(comparison["study"]["path"]),
+        Path(comparison["parent_runtime"]["path"]), Path(study["student"]["checkpoint"]),
+        Path(study["parent_manifest"]))}
+    for entry in routers.values():
+        checkpoint = Path(entry["checkpoint"])
+        for path in (checkpoint, checkpoint.parent / "complete.json", checkpoint.parent / "evaluation/summary.json"):
+            inputs[str(path)] = sha256(path)
+    commands = [[python, "-u", "-m", "stmem.inspection.utility_router_routes", "--mode", "measure",
+        "--manifest", str(manifest_path), "--output", str(output), "--worker-index", "@WORKER@",
+        "--workers", str(args.workers), "--batch-size", str(args.batch_size), "--device", "cuda:0",
+        "--max-hours", measurement_hours(args.walltime)]]
+    job_path, job = render_job(generated, "full_routes", repo=repo, code_root=code_root, python=python,
+        site=site, commands=commands, inputs=inputs, partition=args.partition, gpu_type=args.gpu_type,
+        cpus=8, mem="64G", walltime=args.walltime, workers=args.workers,
+        max_concurrent=args.max_concurrent, exclude=args.exclude,
+        outputs=[output / f"worker_{worker}.json" for worker in range(args.workers)])
+    return {"schema": LAUNCH_SCHEMA, "name": args.name, "preference_name": args.preference_name,
+        "preference_plan": str(fit_plan_path), "manifest": str(manifest_path),
+        "manifest_sha256": sha256(manifest_path), "experiment_id": manifest["experiment_id"],
+        "repo": str(repo), "python": python, "code_root": str(code_root), "output": str(output),
+        "job": str(job_path), "resources": job["resources"],
+        "launch_options": {key: getattr(args, key) for key in (
+            "preference_name", "workers", "max_concurrent", "batch_size", "partition", "gpu_type", "walltime", "exclude")},
+        "scope": "Matched regression/preference full routes on the fixed development panel; not closed-loop success"}
 
 
 def status(plan):
@@ -162,6 +218,8 @@ def main(argv=None):
     parser.add_argument("--site", type=Path, default=REPO / "hpc/site_b200_4gpu.env")
     parser.add_argument("--name", type=profile_name, default="utility_router_std95k_full_routes")
     parser.add_argument("--pilot-name", type=profile_name, default="utility_router_std95k")
+    parser.add_argument("--preference-name", type=profile_name,
+                        help="Completed regression/preference comparison; replaces the original pilot fits")
     parser.add_argument("--stage", choices=("run", "status", "report"), default="run")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--max-concurrent", type=int, default=4)

@@ -197,3 +197,75 @@ def test_equal_state_and_task_weighting_do_not_duplicate_candidate_weights(tmp_p
         assert values["near_zero_fraction"] == .625
         assert values["mean"] == pytest.approx(original_mean/2)
     assert row["baseline_raw_expert_loss"]["confirmation"]["mean"] == 2.
+
+
+def _embedded_views(path):
+    document = path.read_text()
+    marker = "<script>const views="
+    return json.JSONDecoder().raw_decode(document, document.index(marker) + len(marker))[0]
+
+
+def test_refresh_copied_report_needs_no_label_paths_and_preserves_original_artifacts(tmp_path, monkeypatch):
+    from stmem.inspection import utility_gain_distribution as module
+    from stmem.training.checkpoints import file_sha256
+
+    labels, report = tmp_path / "labels", tmp_path / "report"
+    synthetic_dataset(labels)
+    run(labels, report)
+    before = {path.name: file_sha256(path) for path in report.iterdir()}
+    old_payload = _embedded_views(report / "index.html")
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("HTML refresh must not access label arrays or parse candidate rows")
+
+    monkeypatch.setattr(module, "labels_identity", forbidden)
+    monkeypatch.setattr(module, "read_state", forbidden)
+    monkeypatch.setattr(gzip, "open", forbidden)
+    target = report / "index_log.html"
+    result = module.rerender(report, target)
+    assert result["status"] == "complete" and target.exists()
+    assert _embedded_views(target) == old_payload
+    for name, sha in before.items():
+        assert file_sha256(report / name) == sha
+    rendered = target.read_text()
+    assert 'id="histogram-scale"' in rendered
+    assert 'value="linear"' in rendered and 'value="log"' in rendered
+    assert "not a probability density" in rendered
+    provenance = json.loads((report / "index_log.html.provenance.json").read_text())
+    assert provenance["html_sha256"] == file_sha256(target)
+    assert provenance["source_receipt_sha256"] == before["complete.json"]
+    with pytest.raises(FileExistsError):
+        module.rerender(report, report / "index.html")
+
+
+def test_refresh_rejects_changed_artifact_and_summary_receipt(tmp_path):
+    from stmem.inspection.utility_gain_distribution import rerender
+    from stmem.training.checkpoints import file_sha256
+
+    labels, report = tmp_path / "labels", tmp_path / "report"
+    synthetic_dataset(labels)
+    run(labels, report)
+    summary_path = report / "summary.json"
+    summary = json.loads(summary_path.read_text())
+    summary["epsilon"] = 123.
+    atomic_json(summary, summary_path)
+    with pytest.raises(ValueError, match="artifact checksum"):
+        rerender(report, report / "changed.html")
+    receipt_path = report / "complete.json"
+    receipt = json.loads(receipt_path.read_text())
+    receipt["artifacts"]["summary.json"] = file_sha256(summary_path)
+    atomic_json(receipt, receipt_path)
+    with pytest.raises(ValueError, match="summary does not match"):
+        rerender(report, report / "changed.html")
+    assert not (report / "changed.html").exists()
+
+
+def test_refresh_cli_cannot_change_gain_threshold_or_mix_input_modes():
+    from stmem.inspection.utility_gain_distribution import main
+
+    with pytest.raises(SystemExit) as error:
+        main(["--report", "/missing", "--html-output", "new.html", "--epsilon", "1"])
+    assert error.value.code == 2
+    with pytest.raises(SystemExit) as error:
+        main(["--report", "/missing", "--labels", "/labels", "--html-output", "new.html"])
+    assert error.value.code == 2
