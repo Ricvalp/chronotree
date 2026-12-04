@@ -428,11 +428,16 @@ def load_utility_router(path, *, device="cpu", expected_student_sha256=None,
     if not math.isfinite(state["target_scale"]) or state["target_scale"] <= 0:
         raise ValueError("Invalid utility target scale")
     if "preference_comparison" in state["protocol"]:
-        from stmem.training.utility_router_preferences import OBJECTIVES, SAMPLER
+        from stmem.training.utility_router_preferences import GAP_WEIGHTING, OBJECTIVES, PAIR_WEIGHTS, SAMPLER
         comparison = state["protocol"]["preference_comparison"]
         objective = state["protocol"].get("fit", {}).get("objective")
+        pair_weight = comparison.get("pair_weight", "equal")
         margin = comparison.get("margin", float("nan"))
         if (objective not in OBJECTIVES or comparison.get("sampler") != SAMPLER
+                or pair_weight not in PAIR_WEIGHTS
+                or (pair_weight == "capped_gap" and (
+                    objective != "preference" or comparison.get("gap_weighting") != GAP_WEIGHTING))
+                or (pair_weight == "equal" and "gap_weighting" in comparison)
                 or state["provenance"].get("fit_objective") != objective
                 or identity["target"] != "packet" or not math.isfinite(margin) or margin < 0
                 or (objective == "preference" and state["target_scale"] != 1.)
@@ -526,6 +531,8 @@ def _train_locked(study_path, output, *, reader, target, resume, device, stop_fi
     run_name = f"{study['student']['name']}-{reader.lower()}-{target}"
     if preference is not None:
         run_name += f"-{preference.objective}"
+        if preference.pair_weight == "capped_gap":
+            run_name += "-gap-weighted"
     started = time.perf_counter()
     with _stop_signals() as signals, _router_project(), RunTracker(
         cfg, output, job_type="utility_router", name=run_name,
@@ -629,6 +636,8 @@ def evaluate(study_path, output, *, reader, target, checkpoint=None, device="aut
     run_name = f"utility-{study['student']['name']}-{reader.lower()}-{target}"
     if preference is not None:
         run_name += f"-{preference.objective}"
+        if preference.pair_weight == "capped_gap":
+            run_name += "-gap-weighted"
     with _router_project(), RunTracker(cfg, destination, job_type="evaluation",
                                       name=run_name,
                                       metadata={**evaluation_identity, "scope": "offline development, not robot success"},

@@ -24,6 +24,14 @@ from stmem.training.checkpoints import file_sha256
 SCHEMA = "utility_router_preferences_v1"
 OBJECTIVES = ("regression", "preference")
 SAMPLER = "uniform_context_uniform_distinct_pair_v1"
+PAIR_WEIGHTS = ("equal", "capped_gap")
+GAP_WEIGHTING = {
+    "reference": "fit_informative_within_context_pairs",
+    "quantile": 0.75,
+    "min_weight": 0.25,
+    "max_weight": 4.0,
+    "normalization": "sum_weights_in_batch",
+}
 
 
 def _objective(value):
@@ -44,7 +52,7 @@ def _label_inventory(study_path, study):
 
 
 def build_manifest(study_path, study, parent_runtime, source, *, steps=5000, batch=256,
-                   seed=None, margin=1e-4):
+                   seed=None, margin=1e-4, pair_weight="equal"):
     """Bind the exact old study/labels to a fresh objective-comparison identity."""
     study_path = Path(study_path).resolve()
     if read_json(study_path) != study:
@@ -62,6 +70,8 @@ def build_manifest(study_path, study, parent_runtime, source, *, steps=5000, bat
         raise ValueError("Matched pair fitting needs an even candidate-row batch of at least two")
     if isinstance(margin, bool) or not math.isfinite(margin) or margin < 0:
         raise ValueError("Pair margin must be a finite nonnegative numerical tolerance")
+    if pair_weight not in PAIR_WEIGHTS:
+        raise ValueError("Unknown preference pair weighting")
     if seed is None:
         seed = protocol["seed"]
     if isinstance(seed, bool) or not isinstance(seed, int) or not 0 <= seed < 2**32:
@@ -72,11 +82,13 @@ def build_manifest(study_path, study, parent_runtime, source, *, steps=5000, bat
         "sampler": SAMPLER, "target": "packet", "objectives": list(OBJECTIVES),
         "margin": float(margin), "margin_units": "raw_signed_expert_FM_gain",
         "margin_interpretation": "fixed_numerical_tolerance_not_statistical_certainty",
-        "pair_weight": "equal", "sampling_uses_labels": False,
+        "pair_weight": pair_weight, "sampling_uses_labels": False,
         "singleton_contexts": "excluded_from_both_fits_retained_in_full_context_evaluation",
         "uninformative_preference_batch": "zero_connected_loss_skip_optimizer_update",
         "selection_checkpoint": "fixed_final_step_not_confirmation_best",
     }
+    if pair_weight == "capped_gap":
+        protocol["preference_comparison"]["gap_weighting"] = deepcopy(GAP_WEIGHTING)
     body = {
         "schema": SCHEMA, "source": deepcopy(source),
         "study": {"path": str(study_path), "sha256": file_sha256(study_path),
@@ -112,7 +124,8 @@ def verify_manifest(path, *, verify_source=True, verify_dependencies=True):
     expected = build_manifest(parent["path"], study, manifest["parent_runtime"], manifest["source"],
                               steps=options["steps"], batch=options["batch"],
                               seed=manifest["protocol"]["seed"],
-                              margin=manifest["protocol"]["preference_comparison"]["margin"])
+                              margin=manifest["protocol"]["preference_comparison"]["margin"],
+                              pair_weight=manifest["protocol"]["preference_comparison"]["pair_weight"])
     if expected != manifest:
         raise ValueError("Preference labels, state splits or protocol changed")
     return manifest
@@ -121,6 +134,9 @@ def verify_manifest(path, *, verify_source=True, verify_dependencies=True):
 def objective_study(manifest, objective):
     """A fit is source-owned by the comparison, while labels retain their parent."""
     objective = _objective(objective)
+    if (manifest["protocol"]["preference_comparison"].get("pair_weight", "equal") == "capped_gap"
+            and objective != "preference"):
+        raise ValueError("Capped-gap weighting is a preference-only ablation")
     study = {key: deepcopy(manifest[key]) for key in (
         "experiment_id", "source", "configuration", "student", "dependencies",
         "data_identity", "states", "protocol")}
@@ -149,6 +165,14 @@ class PairwiseFit:
         if protocol["sampler"] != SAMPLER:
             raise ValueError("Unknown matched pair sampler")
         self.objective = _objective(study["protocol"]["fit"]["objective"])
+        self.pair_weight = protocol.get("pair_weight", "equal")
+        if self.pair_weight not in PAIR_WEIGHTS:
+            raise ValueError("Unknown preference pair weighting")
+        if self.pair_weight == "capped_gap":
+            if self.objective != "preference":
+                raise ValueError("Capped-gap weighting is a preference-only ablation")
+            if protocol.get("gap_weighting") != GAP_WEIGHTING:
+                raise ValueError("Capped-gap weighting protocol changed")
         self.seed = int(study["protocol"]["seed"])
         self.margin = float(protocol["margin"])
         if not math.isfinite(self.margin) or self.margin < 0:
@@ -159,19 +183,36 @@ class PairwiseFit:
         self.starts = torch.tensor([g["start"] for g in self.groups])
         self.counts = torch.tensor([g["count"] for g in self.groups])
         gain = table["discovery_packet_gain"]
-        pairs, informative, spread = 0, 0, []
+        pairs, informative, spread, informative_gaps = 0, 0, [], []
         for group in self.groups:
             values = gain[group["start"]:group["start"] + group["count"]]
             left, right = np.triu_indices(len(values), 1)
             pairs += len(left)
-            informative += int(np.sum(np.abs(values[left] - values[right]) > self.margin))
+            gaps = np.abs(values[left] - values[right])
+            informative += int(np.sum(gaps > self.margin))
             spread.append(float(np.ptp(values)))
+            if self.pair_weight == "capped_gap":
+                if not np.isfinite(values).all() or not np.isfinite(gaps).all():
+                    raise ValueError("Gap weighting requires finite fitting discovery gains")
+                informative_gaps.append(gaps[gaps > self.margin])
         self.tail_spread_threshold = float(np.quantile(spread, .9))
         self.metadata = {"objective": self.objective, "pair_sampler": SAMPLER,
                          "fit_pair_contexts": len(self.groups), "fit_possible_pairs": pairs,
                          "fit_informative_pairs": informative, "pair_numerical_margin": self.margin,
                          "fit_discovery_spread_p90": self.tail_spread_threshold,
-                         "pair_weight": "equal", "sampling_uses_labels": False}
+                         "pair_weight": self.pair_weight, "sampling_uses_labels": False}
+        self.gap_scale = 1.0
+        if self.pair_weight == "capped_gap":
+            # Only FIT/discovery labels calibrate the weights. This does not
+            # consume RNG, change pair exposure, or inspect confirmation data.
+            if informative:
+                self.gap_scale = float(np.quantile(np.concatenate(informative_gaps),
+                                                  GAP_WEIGHTING["quantile"]))
+                if not math.isfinite(self.gap_scale) or self.gap_scale <= 0:
+                    raise ValueError("Invalid fitting discovery gap scale")
+            self.metadata.update(gap_weighting=deepcopy(GAP_WEIGHTING),
+                                 fit_gap_scale=self.gap_scale, fit_gap_scale_pairs=informative,
+                                 fit_gap_scale_fallback=not bool(informative))
 
     def sample(self, batch, step):
         if batch < 2 or batch % 2:
@@ -194,13 +235,25 @@ class PairwiseFit:
         if self.objective == "regression":
             loss = F.smooth_l1_loss(scores, gains / scale)
         elif count:
-            loss = F.softplus(-gap[informative].sign()
-                              * (scores[:, 0] - scores[:, 1])[informative]).mean()
+            terms = F.softplus(-gap[informative].sign()
+                               * (scores[:, 0] - scores[:, 1])[informative])
+            if self.pair_weight == "capped_gap":
+                weights = (gap[informative].detach().abs() / self.gap_scale).clamp(
+                    GAP_WEIGHTING["min_weight"], GAP_WEIGHTING["max_weight"])
+                loss = (weights * terms).sum() / weights.sum()
+            else:
+                loss = terms.mean()
         else:
             loss = prediction.sum() * 0
-        return loss, {"training/sampled_pairs": len(gap), "training/informative_pairs": count,
-                      "training/informative_pair_fraction": count / len(gap)}, (
-                          self.objective == "regression" or count > 0)
+        metrics = {"training/sampled_pairs": len(gap), "training/informative_pairs": count,
+                   "training/informative_pair_fraction": count / len(gap)}
+        if self.pair_weight == "capped_gap" and count:
+            metrics.update({"training/pair_weight_mean": float(weights.mean().item()),
+                            "training/pair_weight_min": float(weights.min().item()),
+                            "training/pair_weight_max": float(weights.max().item()),
+                            "training/pair_weight_effective_pairs": float(
+                                (weights.sum().square() / weights.square().sum()).item())})
+        return loss, metrics, self.objective == "regression" or count > 0
 
     def metrics(self, predictions, table):
         scores = np.asarray(predictions, dtype=np.float64)

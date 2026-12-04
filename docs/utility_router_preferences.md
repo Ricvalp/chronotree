@@ -180,3 +180,11 @@ No real router fits, GPU inference, Slurm submission or new simulation ran local
 for this change. Teacher architecture and tensor shapes are unchanged.
 The final targeted suite passed 100 CPU tests; Ruff and `git diff --check`
 passed. The teacher diagram's code/config snapshot check also passed unchanged.
+
+## Capped-gap weighting follow-up
+
+The separate [TREE preference weighting ablation](utility_router_gap_weighting.md)
+reuses the completed 20k baseline with identical candidate exposure. It weights
+pair losses by capped fitting-only discovery gaps, retaining harmful candidates
+and the full unweighted evaluation distribution. It submits one new fit and does
+not alter this four-arm comparison.

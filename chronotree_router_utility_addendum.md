@@ -701,3 +701,19 @@ changes, adaptation cycle or final-partition tuning is included.
 
 Commands, resource requests and validation scope are documented in
 [utility_router_preferences.md](docs/utility_router_preferences.md).
+
+## 21. 4 December amendment: capped-gap preference weighting
+
+The user authorized one TREE-preference ablation against the completed 20k
+unweighted baseline. Preserve its frozen S_STD95k student, discovery labels,
+episode partitions, model initialization, step-addressed candidate pairs and
+20k fitting budget. Weight informative within-context pair losses by their
+absolute discovery gain difference divided by the fitting-only 75th-percentile
+informative gap, clipped to `[0.25, 4]`; normalize by the batch weight sum.
+Numerical ties retain the original margin, harmful candidates remain included,
+and confirmation/development labels never calibrate weights or affect training.
+Keep all evaluation contexts and unweighted outcome metrics. Compare the fixed
+20k endpoint against the existing unweighted TREE preference checkpoint, using
+paired episode-aware uncertainty. This is a bounded fitting diagnostic, not
+evidence of a matched TREE-versus-FLAT improvement or a closed-loop success
+claim. See [utility_router_gap_weighting.md](docs/utility_router_gap_weighting.md).

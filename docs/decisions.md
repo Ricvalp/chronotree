@@ -2056,6 +2056,27 @@ No workstation GPU was used, and no cluster job was submitted. Actual full-panel
 B200 throughput remains unmeasured. Commands, outputs and progress checks are in
 `docs/refinement_utility_b200.md`.
 
+## Capped-gap preference weighting — 2026-12-04
+
+Add the requested one-arm TREE preference diagnostic on the existing S_STD95k
+labels. It starts from the same initialization and uses the same candidate
+stream, optimizer and 20k budget as the completed unweighted baseline. The only
+fitting change is a capped, normalized weight from the within-context absolute
+discovery gain gap. Its 75th-percentile scale uses informative fitting pairs
+only; no development or confirmation data affects weights or gradients.
+Harmful/ordinary comparisons stay included and full held-out evaluation stays
+unweighted. The q75 scale, fixed clipping limits, weight statistics and immutable
+protocol are recorded. Original unweighted manifests retain their exact shape.
+
+The separate launcher verifies and pins the completed baseline under its old
+runtime, then exports committed new code for one B200 job. An optional source
+checkout lets the user keep running evaluations' main checkout unchanged;
+their source checks are not weakened. No existing checkpoint is relabeled or
+continued under changed loss semantics. This is a TREE-only ablation and cannot
+establish a matched TREE advantage. Local verification is CPU synthetic; no
+cluster submission or real-data performance result is claimed. Commands and
+the exact loss are in `docs/utility_router_gap_weighting.md`.
+
 ## Utility lock recovery preserves the frozen runtime — 2026-11-15
 
 Fix shared measurement identity initialization to wait for sibling shards,
