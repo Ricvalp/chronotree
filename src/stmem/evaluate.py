@@ -226,7 +226,7 @@ def main():
     if router_path:
         hashes[str(Path(router_path).resolve())] = file_sha256(router_path)
         router_header = load_checkpoint(router_path)
-        if router_header.get("schema") == "utility_router_checkpoint_v1":
+        if router_header.get("schema") in ("utility_router_checkpoint_v1", "utility_router_ppo_checkpoint_v1"):
             from stmem.evaluation.utility_router import evaluation_settings
 
             if args.split != "val":
@@ -360,13 +360,13 @@ def _evaluate(cfg, args, checkpoint, router_path, output, planned, hashes, exist
     router = None
     if router_path:
         router_state = load_checkpoint(router_path)
-        if router_state.get("schema") == "utility_router_checkpoint_v1":
-            from stmem.training.utility_routers import load_utility_router
+        if router_state.get("schema") in ("utility_router_checkpoint_v1", "utility_router_ppo_checkpoint_v1"):
+            from stmem.evaluation.utility_router import load_deployable_router
             from stmem.evaluation.utility_router import evaluation_settings
 
             if args.split != "val":
                 raise ValueError("Expert-utility pilot checkpoints are validation-only")
-            router, router_state = load_utility_router(
+            router, router_state = load_deployable_router(
                 router_path, device=device, expected_student_sha256=file_sha256(checkpoint),
                 expected_reader=args.method.lower(),
             )

@@ -20,10 +20,23 @@ from stmem.memory.records import record_bytes
 from stmem.memory.utility_routing import candidate_features, query_features, route
 from stmem.training.packed_context import _empty_columns, _take, columns_bank, flat_residual_columns
 
+UTILITY_SCHEMAS = ("utility_router_checkpoint_v1", "utility_router_ppo_checkpoint_v1")
+
+
+def load_deployable_router(path, **kwargs):
+    """Explicit supervised/PPO provenance; both deploy the same packet actor."""
+    from stmem.training.runtime import load_checkpoint
+    state = load_checkpoint(path)
+    if state.get("schema") == "utility_router_ppo_checkpoint_v1":
+        from stmem.training.router_ppo_core import load_ppo_router
+        return load_ppo_router(path, **kwargs)
+    from stmem.training.utility_routers import load_utility_router
+    return load_utility_router(path, **kwargs)
+
 
 def evaluation_settings(state, *, controller=None, selection=None, budget=None):
     """Bind controller/control interventions to an exact, trained utility schema."""
-    if state.get("schema") != "utility_router_checkpoint_v1":
+    if state.get("schema") not in UTILITY_SCHEMAS:
         if controller is not None or selection is not None:
             raise ValueError("Router controller/selection overrides require an expert-utility router checkpoint")
         return None
@@ -33,8 +46,12 @@ def evaluation_settings(state, *, controller=None, selection=None, budget=None):
     controller, selection = controller or "packet", selection or "learned"
     if controller not in ("packet", "local") or selection not in ("learned", "random", "uniform"):
         raise ValueError("Invalid expert-utility controller/selection")
-    return {"protocol": protocol, "controller": controller, "selection": selection,
-            "scope": "development_only", "comparison": "credit_target" if controller == "packet" else "controller"}
+    settings = {"protocol": protocol, "controller": controller, "selection": selection,
+                "scope": "development_only", "comparison": "credit_target" if controller == "packet" else "controller"}
+    if state.get("schema") == "utility_router_ppo_checkpoint_v1":
+        settings.update(comparison="ppo_task_success", training_objective="terminal_task_success",
+                        ppo_manifest_id=state["ppo_manifest_id"])
+    return settings
 
 
 def record_columns(records, width):

@@ -817,3 +817,35 @@ are verified and reused under the unchanged panel, checkpoints and worker count.
 and launch-command identity checks; Ruff and architecture checks passed. No
 workstation GPU or HPC allocation was used. The retry commands and original
 result locations are recorded in `docs/refinement_utility_b200.md`.
+
+## Preliminary router-only PPO implementation — 2026-12-04
+
+Implemented a separate training-only terminal-success pilot initialized from the
+expanded-label, 20k-step TREE regression router and the exact frozen S_STD95k
+student. The default is 16 synchronous rounds of 32 task-balanced episodes,
+four B200s and eight persistent simulation workers. Only the packet actor and a
+small observable-query critic train. The learner preserves the accepted budget,
+observation/action cadence, causal history boundary and exact leaf coverage.
+
+Every round owns one immutable behavior checkpoint. Recorded candidate pools
+and behavior likelihoods are replayed before optimization. Checkpoints include
+actor, critic, optimizer, RNG, identities and round metrics. Interrupted
+collection reuses complete episodes and retries unfinished original scenes;
+infrastructure/policy exceptions cannot silently become task failures or easier
+replacement scenes. Separate PPO provenance is accepted by the existing TREE
+and FLAT evaluation workflows. Commands and matched initial/random/final
+evaluation are in `docs/router_ppo.md`.
+
+Verification: 94 PPO-specific CPU tests passed (core 17, rollout 14, coordinator
+4, production evaluation 10, launcher 21, real preflight integration 28).
+Related existing evaluation, routing, memory and coverage regressions passed.
+Fixtures use synthetic weights/scenes and mocked simulators; real preflight
+checks reject synthetic alignment records. Ruff and whitespace checks passed.
+Reviewed the unchanged teacher context/layer contract and regenerated diagram
+artifacts; only source fingerprints changed, and snapshot/XML checks passed.
+
+No workstation GPU, real simulator rollout, training allocation or Slurm
+submission was run. Actual GPU likelihood replay, simulator reliability,
+throughput and reward learning remain to be measured on the HPC. Sparse-reward
+rounds explicitly log return diversity and zero-advantage diagnostics; no PPO
+success improvement is claimed from implementation tests.

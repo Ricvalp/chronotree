@@ -717,3 +717,39 @@ Keep all evaluation contexts and unweighted outcome metrics. Compare the fixed
 paired episode-aware uncertainty. This is a bounded fitting diagnostic, not
 evidence of a matched TREE-versus-FLAT improvement or a closed-loop success
 claim. See [utility_router_gap_weighting.md](docs/utility_router_gap_weighting.md).
+
+## 22. 4 December amendment: separate router-only PPO pilot
+
+After the supervised comparisons, the user explicitly requested a preliminary
+PPO experiment. This is a separate follow-up to the original no-PPO study above;
+its results must not be presented as supervised refinement-utility results.
+Freeze the exact S_STD95k compact policy and start from the completed TREE
+regression router trained on the expanded labels for 20k steps. An independently
+declared FLAT pilot is supported, but is not automatically launched.
+
+Only the packet actor and a small observable-query critic are optimized. Sample
+categorical packet choices from the existing legal equal-cost candidate pools,
+refreshing the query after each allocation. Keep exact leaf coverage, causal
+history/current boundaries, 128 historical tokens, 16 predicted targets at
+10 Hz, eight executed targets and eight flow integration steps unchanged.
+Record the actual candidate features, selected action and behavior likelihood
+for each packet decision. PPO updates replay those stored pools, not newly
+generated alternatives. No task progress, object state, expert action or future
+observation becomes a router/critic feature.
+
+Use official training scenes from the sealed fitting pool, excluding diagnostic
+and reserved episodes. The default budget is 16 synchronous rounds of 32 complete
+episodes, balanced across the 16 tasks. All actors in a round share one immutable
+behavior checkpoint. Return is undiscounted terminal task success (1 or 0), with
+no action-loss or task-specific reward shaping. Infrastructure errors abort a
+round; completed outcomes are retained, and unfinished scenes resume with the
+same roster, seeds and actor. Singleton packets contribute value examples but
+not artificial actor-choice or entropy terms.
+
+Save every completed round, retain the fixed final endpoint for comparison, and
+evaluate greedily against the supervised initialization and matched random
+selection on the same validation episodes. Do not select PPO weights or tune
+the learning protocol using test success. Training success and supervised
+initialization performance are distinct from a measured PPO improvement.
+Commands, defaults, provenance and current verification limits are in
+[router_ppo.md](docs/router_ppo.md).

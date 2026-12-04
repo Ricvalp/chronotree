@@ -360,7 +360,7 @@ def main():
         checkpoint_cfg = checkpoint_state["config"]
         if args.router_checkpoint:
             router_header = load_checkpoint(args.router_checkpoint)
-            if router_header.get("schema") == "utility_router_checkpoint_v1":
+            if router_header.get("schema") in ("utility_router_checkpoint_v1", "utility_router_ppo_checkpoint_v1"):
                 from stmem.evaluation.utility_router import evaluation_settings
 
                 saved_settings = cfg["evaluation"].get("utility_routing", {})

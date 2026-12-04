@@ -45,6 +45,7 @@ class OnlinePolicy:
         router_hash="",
         selection_family=None,
         intervention="none",
+        routing_controller=None,
     ):
         if budget < 1:
             raise ValueError("History budget must be positive")
@@ -92,6 +93,18 @@ class OnlinePolicy:
         if method not in ("FULL", "CURRENT", "PERCEIVER"):
             self.memory.validate_budget(budget)
         self.utility_router = None
+        if routing_controller is not None:
+            if (cfg["evaluation"]["split"] != "train" or router is not None
+                    or selection_family is not None or intervention != "none"
+                    or method not in ("TREE", "FLAT")
+                    or routing_controller.reader != method or routing_controller.budget != budget
+                    or not getattr(routing_controller, "ppo_training_controller", False)):
+                raise ValueError("An explicit PPO controller is restricted to matched training rollouts")
+            protocol = routing_controller.protocol
+            if (cfg["model"]["execute"] != protocol["execute_targets"]
+                    or cfg["model"]["flow_steps"] != protocol["flow_steps"]):
+                raise ValueError("PPO must preserve its frozen execution/flow protocol")
+            self.utility_router = routing_controller
         from stmem.memory.utility_routing import FEATURE_SCHEMA
 
         if router is not None and getattr(router, "feature_schema", None) == FEATURE_SCHEMA:

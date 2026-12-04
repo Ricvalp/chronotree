@@ -2077,6 +2077,35 @@ establish a matched TREE advantage. Local verification is CPU synthetic; no
 cluster submission or real-data performance result is claimed. Commands and
 the exact loss are in `docs/utility_router_gap_weighting.md`.
 
+## Router-only PPO pilot — 2026-12-04
+
+Implement the user's newly authorized on-policy follow-up separately from the
+supervised utility studies. The default warm start is TREE regression, expanded
+labels, 20k fitting steps, with its exact S_STD95k compact policy frozen. PPO
+changes only the existing packet actor and a 128-hidden-unit query-only critic.
+Success is the simulator's terminal 0/1 reward; there is no privileged input or
+task-specific shaping. Gamma=1 avoids penalizing a trajectory merely because its
+history needs more packet decisions. Singleton decisions have no actor/entropy
+loss; their value targets remain valid.
+
+Preserve the accepted budget and action timing, original candidate generation,
+causality and exact coverage. A synchronous round stores actual on-policy pools
+and behavior probabilities and verifies them before updating. Training episodes
+come only from the sealed permitted training pool. Commit optimizer/actor/critic
+and RNG state each round; resume partial collections using the same immutable
+actor and episode roster. Retain outcome summaries; delete raw feature buffers
+only after a durable round commit to bound storage. Policy/infrastructure errors
+abort collection rather than selecting easier replacement episodes.
+
+Use a distinct checkpoint schema with student/teacher/initial-router identities
+and explicit PPO provenance. Existing evaluation dispatch supports these actors
+without treating them as supervised credit-target fits. The fixed final actor,
+initial actor and random packet controller share a matched validation protocol.
+The teacher diagram is unchanged: its encoders, token metadata, context and flow
+head have not changed. The only online-policy extension is a guarded training-
+split routing-controller hook. See `docs/router_ppo.md`; CPU diagnostic checks
+are recorded in `docs/status.md`. No RL performance result is implied.
+
 ## Utility lock recovery preserves the frozen runtime — 2026-11-15
 
 Fix shared measurement identity initialization to wait for sibling shards,
