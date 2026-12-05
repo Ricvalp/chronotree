@@ -52,7 +52,7 @@ excludes potentially large history activations, temporary workspaces and CUDA.
 Training settings describe core repository defaults, not a live HPC run or an
 arbitrarily overridden generated job configuration.
 
-The final card on **Frozen vision** describes the separate expert-utility router
+Section 8 on **Frozen vision** describes the separate expert-utility router
 pilot. Its query includes current visual tokens, task text and summaries of the
 currently selected history; its candidate describes a feasible refinement region.
 The same small MLP is fitted to immediate or completed-packet expert-FM gains.
@@ -62,6 +62,16 @@ work; it does not inherit the original heap controller's O(B) search claim.
 Expert actions and diffusion noise are supervision only, never router inputs.
 The teacher and compact action head remain frozen. See
 [the launch and interpretation guide](utility_router_pilot.md).
+
+Section 9 shows four compact students with a single reader each. All four use
+XYZRGB points with frozen OpenAI CLIP RN50 layer1 descriptors from the front
+and wrist cameras. Three start from the accepted teacher and use its cached
+encoder outputs. The fourth reads the per-point descriptors during training
+and learns its own 256 → 128 projection, point-cloud tokenizer, goal encoder
+and action policy from scratch. Its random TREE frontier partitions freshly
+encoded visual leaves. Gradients pass through each region mean to the tokenizer
+and descriptor projection. The CLIP backbone stays frozen during rollouts as well.
+Rollouts for all four use random selection in the training reader family.
 
 The core teacher runs for 100,000 optimizer updates with effective batch 256.
 Its microbatch setting of 64 is a per-device maximum: four GPUs use 64 decisions

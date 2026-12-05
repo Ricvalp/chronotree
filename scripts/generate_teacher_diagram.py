@@ -92,6 +92,7 @@ SOURCES = [
     "src/stmem/models/spacetime_encoder.py",
     "src/stmem/models/batched_spacetime.py",
     "src/stmem/models/batched_policy.py",
+    "src/stmem/models/random_tree_batch.py",
     "src/stmem/models/event_encoder.py",
     "src/stmem/models/text_encoder.py",
     "src/stmem/models/metadata_adapter.py",
@@ -109,6 +110,7 @@ SOURCES = [
     "src/stmem/data/cache_source.py",
     "hpc/train_compact.py",
     "hpc/student_utility.py",
+    "hpc/reader_students.py",
     "hpc/cache_hierarchy.py",
     "src/stmem/training/attention.py",
     "src/stmem/training/logging_options.py",
@@ -288,6 +290,14 @@ def snapshot():
                 "matching": "same states/families/target and prefix counts; independent action-noise stream",
                 "exclusions": "all diagnostic episodes and original router-validation partition",
                 "teacher_context_unchanged": True,
+            },
+            "single_reader_students": {
+                "launcher": "hpc/reader_students.py",
+                "shared_visual_input": "XYZRGB with frozen OpenAI CLIP RN50 layer1 descriptors from front and wrist cameras",
+                "frozen_encoder_arms": ["random TREE", "random FLAT", "effect-selected TREE during training"],
+                "scratch_arm": "random TREE with a freshly initialized CLIP descriptor projection, point-cloud tokenizer, goal encoder and action policy",
+                "decoder_input": "current visual tokens, goal, source clocks and exact-cover history",
+                "rollout_reader": "random selection within the student's reader family",
             },
             "router_architecture_experiments": {
                 "launcher": "hpc/router_architectures.py",
@@ -1410,7 +1420,7 @@ def frozen_vision(file, facts):
         "frozen",
         "Frozen RGB features · matched state-input experiment",
         "FV-Prop and FV-NoProp share visual evidence, initial shared weights, clocks, action cadence and training budget",
-        height=4100,
+        height=4500,
     )
     p.section(48, 225, 1704, "01  SAME FRAME-LOCAL VISUAL PIPELINE IN BOTH ARMS")
     source = p.card(
@@ -1798,6 +1808,31 @@ def frozen_vision(file, facts):
             "This is a new development study with fresh labels; it does not modify the teacher forward pass or certify closed-loop success.",
         ], tone="note", size=18,
         tooltip="memory/utility_routing.py and evaluation/utility_router.py reuse IndexedArchive packet construction online and in new expert-FM labels. The 4d+6 query and 2d+25 candidate features feed the existing interaction-MLP family. Queries refresh after each allocation, so this controller does not inherit the original heap's O(B) visited-node claim. Expert actions are offline supervision only. Existing teacher-agreement labels and checkpoints remain separate.",
+    )
+    p.section(48, 4090, 1704, "09  SINGLE-READER STUDENTS · COMPACT CONTEXT DURING TRAINING AND ROLLOUT")
+    p.card(
+        48, 4150, 825, 250,
+        "Teacher-initialized · cached visual and task encoders",
+        [
+            "The cached teacher tokens include frozen CLIP appearance.",
+            "Each student learns with a single history reader, TREE or FLAT.",
+            "Random TREE splits and FLAT promotions preserve leaf coverage.",
+            "A third TREE arm compares random frontiers at equal budget",
+            "using expert flow loss. Rollouts use random TREE splits.",
+            "Current visual tokens, goal and clocks accompany the history.",
+        ], tone="visual", size=18,
+    )
+    p.card(
+        927, 4150, 825, 250,
+        "From scratch · frozen CLIP, trainable point tokenizer",
+        [
+            "Each XYZRGB point carries the same frozen CLIP descriptor.",
+            "A fresh projection maps its 256 channels to 128. The point",
+            "tokenizer encodes each causal block using its current weights.",
+            "Random TREE splits partition the leaves. Gradients through each",
+            "region mean train the projection and tokenizer. The goal encoder",
+            "and action head also train from scratch.",
+        ], tone="decoder", size=18,
     )
 
 

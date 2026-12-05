@@ -105,6 +105,26 @@ def _dataset(cfg):
     )
 
 
+def test_bulk_episode_arrays_preserve_each_original_source_row(tmp_path):
+    dataset = _dataset(_fixture_config(tmp_path, tasks=["PickXtimes"]))
+    ref = dataset.episodes[0]
+    with h5py.File(ref.path, "r+") as file:
+        group = file[ref.key]
+        for key in ("points", "proprio"):
+            field = group[key]
+            field[...] = np.arange(field.size, dtype="f4").reshape(field.shape)
+    episode = dataset.load_episode(0)
+    with h5py.File(ref.path, "r") as file:
+        group = file[ref.key]
+        for bank, source in ((episode.conditioning, True), (episode.execution, False)):
+            rows = np.flatnonzero(group["source"][...] == source)
+            assert len(bank) == len(rows)
+            for frame, row in zip(bank, rows):
+                for field in ("points", "proprio", "valid"):
+                    torch.testing.assert_close(getattr(frame, field), torch.from_numpy(group[field][row]),
+                                               atol=0, rtol=0)
+
+
 def _full_episode_oracle(cfg):
     dataset = _dataset(cfg)
     refs, episodes, candidates = [], [], {}

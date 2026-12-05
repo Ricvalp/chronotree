@@ -201,6 +201,8 @@ def main():
     if args.execute_actions is not None and args.split != "val":
         p.error("--execute-actions is validation-only; test evaluation uses its frozen protocol")
     cfg = load_config(args.config)
+    if args.split != "val" and cfg["evaluation"].get("validation_episode_total") is not None:
+        p.error("A fixed total panel is validation-only")
     if not 0 <= args.shard_index < args.num_shards:
         raise ValueError("Invalid shard index")
     count = cfg["evaluation"]["episode_count"] if args.episode_count is None else args.episode_count
@@ -341,6 +343,7 @@ def _evaluate(cfg, args, checkpoint, router_path, output, planned, hashes, exist
     _, execution_override = evaluation_execution_config(
         checkpoint_state["config"], cfg, execute_actions=args.execute_actions, split=args.split,
     )
+    del checkpoint_state  # Release CPU training weights and optimizer slots before starting the renderer.
     if execution_override != args.execution_override:
         raise ValueError("Checkpoint execution settings changed after evaluation preflight")
     if execution_override is not None:

@@ -53,21 +53,18 @@ CACHE_RUNTIME_EXCLUSIONS = frozenset({
 })
 _SELF_PATH = "src/stmem/data/cache_source.py"
 
-# Encoding sources audited through the 10 November utility-study change.
-# The new router-input consumer only reads existing encoded caches. The exact
-# protected baseline also includes audited routing-only changes to policy.py,
-# router.py, analyze.py, runtime.load_router and config validation; no encoder,
-# aggregation, alignment or cached-evidence production computation changed.
-# These model/configuration modules REMAIN protected against future changes.
-# Since the previous audit, the only protected change is checkpoints.py's
-# positive_checkpoint_every/resolve_checkpointing argument handling (7e1d169).
-# Neither function participates in data preparation or encoded-cache production.
-# Checkpoint serialization, encoder weights and content computations are intact.
-# The protected digest includes path names, file lengths and complete file bytes
-# after only the explicit exclusions above and this separately checked module.
-_AUDITED_PROTECTED_SHA256 = "8279311076306ac43916396287d17437cd13464b92359354efccfb0e0131c5ae"
+# The accepted 140k teacher used this format-2 fingerprint. Since its last
+# source audit, the new utilities consume cached tokens for router fitting/PPO,
+# or select train-time contexts from freshly encoded scratch features. They do
+# not produce leaf-cache content. The prepared reader's bulk HDF5 reads return
+# identical per-frame tensors. Policy/scoring changes occur after encoding.
+# The scratch validation accepts frozen CLIP input descriptors for its own
+# trainable tokenizer. It does not alter the accepted teacher's encoder.
+# Keep those files protected: this migration accepts only this exact source
+# tree, including config validation, checkpoint I/O and W&B reporting.
+_AUDITED_PROTECTED_SHA256 = "a4f1899d14786210b86daae13c197c8b1cb7081e283a90e0b4b4b5b9c8efb859"
 _AUDITED_LEGACY_SHA256 = "9cddd3ea461824003854f5b0c42595f5f1f975224d4f59ca0be72d0e1e83dc34"
-_AUDITED_IMPLEMENTATION_SHA256 = "de04a198b148d1cd404321a83740e59b0e771f2baca38331856f044b4e691aa3"
+_AUDITED_IMPLEMENTATION_SHA256 = "eee94229cde0210f9158e40dd5ee5c713d107bea578daa88bbc70487b19ee764"
 
 
 def _implementation_fingerprint(root: Path) -> str:

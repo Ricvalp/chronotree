@@ -233,6 +233,7 @@ class MemoryPolicy(nn.Module):
         return_stats=False,
         progress=None,
         packed_batch=None,
+        tree_positions=None,
     ):
         if isinstance(decision, (list, tuple)):
             from stmem.models.batched_policy import batch_context
@@ -249,10 +250,11 @@ class MemoryPolicy(nn.Module):
                 perceiver=perceiver,
                 progress=progress,
                 packed_batch=packed_batch,
+                tree_positions=tree_positions,
             )
             prediction = self.decoder(noisy_action, time, context, bias)
             return (prediction, stats) if return_stats else prediction
-        if packed_batch is not None:
+        if packed_batch is not None or tree_positions is not None:
             raise ValueError("Packed policy inputs require a list of decisions")
         evidence = evidence if evidence is not None else self.encode(decision)
         records = evidence.archive.leaves if records is None else records

@@ -86,6 +86,7 @@ class PackedContext:
     index_misses: int
     debug: dict | None = None
     study_context: dict | None = None
+    refinement_rows: tuple[torch.Tensor, ...] = ()
 
 
 def context_family(cfg, position, root_count):
@@ -132,6 +133,23 @@ def _tree_indices(index, roots, budget, rng, *, uniform=False):
     return np.asarray(list(frontier.values()), dtype=np.int64)
 
 
+def _tree_proposals(index, roots, leaf_count, budget, rng, count):
+    """Sample complete random frontiers; pack the union of their causal nodes once."""
+    routes = []
+    seen = set()
+    # A saturated all-leaf frontier or a budget fitting just the roots has
+    # exactly one possible context. Node ordering is immaterial to attention.
+    draws = 1 if leaf_count <= budget or len(roots) == budget else count
+    for _ in range(draws):
+        route = _tree_indices(index, roots, budget, rng)
+        key = frozenset(route.tolist())
+        if key not in seen:
+            routes.append(route)
+            seen.add(key)
+    union = np.unique(np.concatenate(routes))
+    return union, tuple(torch.from_numpy(np.searchsorted(union, route)) for route in routes)
+
+
 def _flat_selection(index, leaves, budget, rng):
     names = index["node_id"][leaves]
     groups = list(zip(index["source"][leaves], index["modality"][leaves]))
@@ -145,7 +163,9 @@ def _flat_selection(index, leaves, budget, rng):
     # Exactly one RNG draw per leaf in original archive.leaves order. Sorting
     # ties by stable leaf ID matches select_flat's score ordering.
     scores = [rng.random() for _ in leaves]
-    ranked = sorted(range(len(leaves)), key=lambda i: (-scores[i], str(names[i])))
+    # At most B explicit leaves can survive. After these top B proposals
+    # every other feasible move is a free singleton, normalized below.
+    ranked = heapq.nsmallest(budget, range(len(leaves)), key=lambda i: (-scores[i], str(names[i])))
     remaining = np.bincount(codes, minlength=len(group_names))
     selected = np.zeros(len(leaves), dtype=bool)
     tokens = len(group_names)
@@ -283,10 +303,16 @@ class PackedContextReader:
         if geometry is None:
             geometry = bool(self.cfg["training"].get("utility_study"))
         key = group.file.filename, group.name
-        found = self.indices.pop(key, None)
+        found = self.indices.get(key)
         if found is not None:
             self.hits += 1
             values, size = found
+            self.indices.move_to_end(key)
+            if not geometry or "anchor" in values:
+                # Size accounting iterates all variable-length strings. A
+                # plain hit has no new arrays and only needs the LRU touch.
+                return values
+            self.indices.pop(key)
             self.index_bytes -= size
         else:
             self.misses += 1
@@ -381,6 +407,7 @@ class PackedContextReader:
         selected = _empty_columns(self.width)
         leaves = selected_nodes = None
         study_metadata = None
+        refinement_rows = ()
         if study:
             from stmem.training.utility_study import study_context
 
@@ -410,7 +437,13 @@ class PackedContextReader:
         elif method in ("TREE", "UNIFORM"):
             index = self._index(hierarchy)
             started = time.perf_counter()
-            selected_nodes = _tree_indices(index, roots, budget, rng, uniform=method == "UNIFORM")
+            num_proposals = self.cfg["training"].get("tree_refinement_candidates", 1)
+            if num_proposals > 1:
+                selected_nodes, refinement_rows = _tree_proposals(
+                    index, roots, leaf_count, budget, rng, num_proposals,
+                )
+            else:
+                selected_nodes = _tree_indices(index, roots, budget, rng, uniform=method == "UNIFORM")
             selection_seconds += time.perf_counter() - started
             selected = self._columns(hierarchy["nodes"], selected_nodes, include_max=debug, index=index)
         elif method == "FLAT":
@@ -439,6 +472,7 @@ class PackedContextReader:
             debug={"method": method, "budget": budget, "columns": selected, "roots": roots,
                    "selected_nodes": selected_nodes, "leaves": leaves} if debug else None,
             study_context=study_metadata,
+            refinement_rows=refinement_rows,
         )
 
     def close(self):

@@ -1,5 +1,9 @@
 # Cluster execution
 
+The [single-reader student launcher](single_reader_students.md) submits the
+teacher-initialized TREE, FLAT, best-of-four TREE and scratch TREE jobs, each
+with asynchronous closed-loop validation inside its two-GPU allocation.
+
 Copy `hpc/site.env.example` to the ignored `hpc/site.env`. Fill absolute shared
 repository, data, cache and run paths and the Python executable. If modules are
 needed, `STMEM_ACTIVATE` names a shell file to source. The site file itself uses

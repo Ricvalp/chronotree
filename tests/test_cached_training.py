@@ -40,13 +40,18 @@ def _indexed(cfg):
 
 
 @pytest.mark.skipif(not torch.distributed.is_available(), reason="DDP unavailable")
-@pytest.mark.parametrize("indexed", [False, True], ids=["legacy", "indexed"])
-def test_cached_context_workers_with_two_ddp_ranks(tmp_path, cached_pipeline, indexed):
+@pytest.mark.parametrize("indexed,proposals", [(False, 1), (True, 1), (True, 4)],
+                         ids=["legacy", "indexed", "best_of_four"])
+def test_cached_context_workers_with_two_ddp_ranks(tmp_path, cached_pipeline, indexed, proposals):
     cfg, teacher = cached_pipeline
     if indexed:
         cfg = _indexed(cfg)
     root = tmp_path / "ddp"
     student = _student(cfg, root)
+    if proposals > 1:
+        student["training"].update(context_mix={"tree": 1.0}, tree_refinement_candidates=proposals,
+                                   intermediate_probability=0.0)
+        student["model"].update(budgets=[8], max_execution_frames=6, max_conditioning_frames=1)
     result = _run(_write_config(tmp_path / "ddp.yaml", student), world=2)
     assert result.returncode == 0, result.stderr
     state = torch.load(root / "seed0/compact/last.pt", weights_only=False, map_location="cpu")
@@ -68,6 +73,9 @@ def test_cached_context_workers_with_two_ddp_ranks(tmp_path, cached_pipeline, in
     if indexed:
         assert "hierarchy" in state["provenance"]["dependencies"]
         assert all(row["hierarchy_read_bytes_rank"] > 0 and row["hierarchy_read_seconds_rank"] > 0 for row in rows)
+    if proposals > 1:
+        assert any(row["refinement_distinct_candidates_mean"] > 1 for row in rows)
+        assert all(row["refinement_discovery_mean_minus_selected_mse"] >= 0 for row in rows)
 
 
 @pytest.mark.parametrize("indexed,world", [(False, 1), (True, 1), (True, 2)],

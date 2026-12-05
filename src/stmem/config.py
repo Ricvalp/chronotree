@@ -145,6 +145,27 @@ def validate_config(cfg: dict) -> None:
     from stmem.vision.frozen import resolve_visual_features
 
     resolve_visual_features(cfg)
+    initialization = t.get("student_initialization")
+    if initialization is not None:
+        if cfg.get("stage") != "compact" or initialization not in ("teacher", "scratch"):
+            raise ValueError("student_initialization requires a compact student initialized from teacher or scratch")
+        if initialization == "scratch" and (
+            t.get("context_mix") != {"tree": 1.0} or t.get("hierarchy_cache_root")
+            or t.get("utility_study") or t.get("tree_refinement_candidates", 1) != 1
+            or m.get("proprioception_mode") != "none"
+            or m.get("condition_on_previous_commands", True)
+        ):
+            raise ValueError("Scratch compact students require fresh tokenization, no proprioception and random TREE only")
+    panel = t.get("periodic_rollouts", {})
+    if panel.get("enabled"):
+        if (cfg.get("stage") != "compact" or t.get("context_mix") not in ({"tree": 1.0}, {"flat": 1.0})
+                or t.get("intermediate_probability") != 0 or m["budgets"] != [m["budget"]]):
+            raise ValueError("Periodic student validation needs one random reader and one fixed history budget")
+        episodes = panel.get("episodes", 200)
+        if type(episodes) is not int or not len(cfg["data"]["tasks"]) <= episodes <= 50 * len(cfg["data"]["tasks"]):
+            raise ValueError("Periodic validation must cover every task with at most 50 episodes per task")
+        if type(panel.get("every_steps", 2000)) is not int or panel.get("every_steps", 2000) < 1:
+            raise ValueError("periodic_rollouts.every_steps must be a positive integer")
     from stmem.data.pointcloud import point_sampler_settings
     from stmem.data.center_sampling import center_sampler_settings, center_counts
 

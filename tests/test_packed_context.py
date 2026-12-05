@@ -94,6 +94,87 @@ def test_current_does_not_open_historical_node_payload(indexed, monkeypatch):
         light.close()
 
 
+def test_best_of_k_tree_uses_matched_random_frontiers_and_held_out_flow_draw(indexed):
+    """Synthetic diagnostic for coverage, chosen context, and gradient flow through that context."""
+    from stmem.memory.frontier import validate_frontier
+    from stmem.models.action_flow import flow_sample, masked_mse
+    from stmem.models.policy import choose_records
+    from stmem.training.cached_policy import CachedPolicyForward
+    from stmem.training.packed_context import context_family
+    from stmem.training.utility_study import paired_flow_randomness
+
+    cfg, data, policy, cache, root = indexed
+    cfg["training"].update(context_mix={"tree": 1.0}, tree_refinement_candidates=4,
+                           intermediate_probability=0.0, hierarchy_cache_root=str(root))
+    cfg["model"]["budgets"] = [12]
+    light = LightweightDecisions(data)
+    reader = PackedContextReader(cfg, cache.root, root)
+    dataset = CachedPolicyDataset(data, cache.root)
+    positions = tuple(range(12))
+    try:
+        for position in positions:
+            row = reader.prepare(light.decision(position), position, debug=True)
+            evidence = cache.evidence(data.sample_position(position))
+            names = row.debug["columns"]["node_id"]
+            _, budget, rng = context_family(cfg, position, len(evidence.archive.roots))
+            reference = []
+            seen = set()
+            for _ in range(4):
+                frontier = choose_records(evidence, "TREE", budget, rng=rng).records
+                validate_frontier(frontier, evidence.archive.leaves, budget)
+                ordered = [r.node_id for r in frontier]
+                if frozenset(ordered) not in seen:
+                    reference.append(ordered)
+                    seen.add(frozenset(ordered))
+            assert [list(names[rows.numpy()]) for rows in row.refinement_rows] == reference
+        batch = dataset[positions]
+    finally:
+        dataset.close()
+        reader.close()
+        light.close()
+    assert max(batch.refinement_counts) >= 2
+    policy.requires_grad_(True).train()
+    policy.freeze_encoders()
+    model = CachedPolicyForward(policy)
+    noisy, t, target, _ = flow_sample(batch.target_chunk, batch.target_valid, policy.normalizer)
+    with torch.no_grad():
+        noise, probe_t = paired_flow_randomness(batch.target_chunk, positions, cfg["seed"] + (1 << 32))
+        probe_noisy, _, probe_target, _ = flow_sample(
+            batch.target_chunk, batch.target_valid, policy.normalizer, noise=noise, time=probe_t,
+        )
+        context, bias, _ = model.context(batch)
+        prefix = context.shape[1] - batch.history.valid.shape[1]
+        expected, differences, counts = [], [], []
+        cursor = 0
+        for owner, count in enumerate(batch.refinement_counts):
+            scores = []
+            contexts = []
+            for rows in batch.refinement_rows[cursor:cursor + count]:
+                indices = torch.cat((torch.arange(prefix), prefix + rows[rows >= 0]))
+                tokens, weight = context[owner, indices][None], bias[owner, indices][None]
+                pred = policy.decoder(probe_noisy[owner:owner + 1], probe_t[owner:owner + 1], tokens, weight)
+                scores.append(masked_mse(pred[0], probe_target[owner], batch.target_valid[owner]))
+                contexts.append((tokens, weight))
+            cursor += count
+            scores = torch.stack(scores)
+            win = int(scores.argmin())
+            expected.append(policy.decoder(noisy[owner:owner+1], t[owner:owner+1], *contexts[win]))
+            differences.append(scores.mean() - scores[win])
+            counts.append(contexts[win][0].shape[1] - prefix)
+    pred, stats = model(batch, noisy, t)
+    torch.testing.assert_close(pred, torch.cat(expected), atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(stats["refinement_loss_advantage"], torch.stack(differences), atol=1e-5, rtol=0)
+    assert stats["history_context_tokens"].tolist() == counts
+    with torch.backends.mkldnn.flags(enabled=False):
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            prediction, _ = model(batch, noisy, t)
+            loss = masked_mse(prediction, target, batch.target_valid)
+        loss.backward()
+    for module in (policy.decoder, policy.adapter):
+        assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in module.parameters())
+    assert all(p.grad is None for p in policy.encoder.parameters())
+
+
 def test_tree_reads_only_selected_historical_payload_and_avoids_maximum_columns(indexed, monkeypatch):
     cfg, data, _, cache, root = indexed
     cfg = deepcopy(cfg)

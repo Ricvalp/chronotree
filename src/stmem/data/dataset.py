@@ -265,6 +265,11 @@ class EpisodeDataset:
             source = np.asarray(g["source"])
             actions = torch.from_numpy(np.asarray(g["actions"]))
             masks = torch.from_numpy(np.asarray(g["action_valid"]))
+            # This path materializes every frame anyway. Read each HDF5 dataset
+            # once and let the per-frame tensors share the episode's CPU storage.
+            point_rows = torch.from_numpy(np.asarray(g["points"]))
+            valid_rows = torch.from_numpy(np.asarray(g["valid"]))
+            proprio_rows = torch.from_numpy(np.asarray(g["proprio"]))
             indices = np.asarray(g["source_index"])
             raw_indices = np.asarray(g["raw_index"])
             frames = {"conditioning": [], "execution": []}
@@ -282,9 +287,9 @@ class EpisodeDataset:
                     available = bool(masks[action_row, :7].all())
                 frames[bank].append(
                     Frame(
-                        torch.from_numpy(np.asarray(g["points"][row])),
-                        torch.from_numpy(np.asarray(g["valid"][row])),
-                        torch.from_numpy(np.asarray(g["proprio"][row])),
+                        point_rows[row],
+                        valid_rows[row],
+                        proprio_rows[row],
                         previous,
                         available,
                         float(indices[row]),

@@ -257,11 +257,11 @@ def ready_plan(plan_path):
         raise ValueError("Compact checkpoint already exists; render with --resume")
 
 
-def render_script(plan, site, cfg):
+def render_script(plan, site, cfg, *, startup_module="hpc.train_compact"):
     code_root = plan.get("code_root", plan["repo"])
     directives = {
         "job-name": "stmem_compact_" + plan["name"], "partition": plan["partition"],
-        "gres": f"gpu:{plan['gpus']}", "nodes": "1", "ntasks": "1",
+        "gres": plan.get("gres", f"gpu:{plan['gpus']}"), "nodes": "1", "ntasks": "1",
         "cpus-per-task": str(plan["cpus"]), "mem": plan["mem"], "time": plan["walltime"],
         "output": str(Path(plan["logs"]) / "%x_%j.out"),
         "error": str(Path(plan["logs"]) / "%x_%j.err"),
@@ -291,14 +291,14 @@ def render_script(plan, site, cfg):
     lines.append("unset RANK LOCAL_RANK WORLD_SIZE STMEM_FEATURE_CACHE_ROOT STMEM_SCRATCH_ROOT WANDB_RUN_ID WANDB_RESUME")
     for key, value in sorted(exported.items()):
         lines.append(f"export {key}={shlex.quote(str(value))}")
-    guard = "from hpc.train_compact import ready_plan; ready_plan(" + repr(plan["startup_plan"]) + ")"
+    guard = f"from {startup_module} import ready_plan; ready_plan(" + repr(plan["startup_plan"]) + ")"
     lines.append(shlex.join([plan["python"], "-c", guard]))
     lines.append("export STMEM_STOP_FILE=" + shlex.quote(str(Path(plan["script"]).parent / "stops"))
                  + '/"${SLURM_JOB_ID:-local_$$}.stop"')
     command = ["srun", "--ntasks=1", f"--cpus-per-task={plan['cpus']}", "--cpu-bind=cores", "--gpu-bind=none",
                plan["python"], "-u", "-m", "torch.distributed.run", "--standalone", "--nnodes=1",
                f"--nproc-per-node={plan['gpus']}", "-m", "stmem.train", "--stage", "compact",
-               "--config", plan["config"], "--log-every", "1", "--attention-every", "10",
+               "--config", plan["config"], "--log-every", "1", "--attention-every", str(plan.get("attention_every", 10)),
                "--progress-every-seconds", "30"]
     if plan["resume"]:
         command += ["--resume", plan["resume"]]

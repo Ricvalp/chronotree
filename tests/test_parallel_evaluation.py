@@ -224,10 +224,14 @@ Path({str(pid_file)!r}).write_text(str(child.pid))
     from pathlib import Path
     status = Path(f"/proc/{int(pid_file.read_text())}/stat")
     for _ in range(100):
-        if not status.exists() or status.read_text().split()[2] == "Z":
+        try:
+            process_state = status.read_text().split()[2]
+        except (FileNotFoundError, ProcessLookupError):
+            return  # init can reap the renderer even during the /proc read
+        if process_state == "Z":
             break
         time.sleep(0.01)
-    assert not status.exists() or status.read_text().split()[2] == "Z"
+    assert process_state == "Z"
 
 
 @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP])

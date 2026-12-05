@@ -7,6 +7,7 @@ sampler states before saving and restore their own rank on resume.
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -90,26 +91,17 @@ def atomic_save(payload: Any, path: str | Path, keep_previous: bool = True) -> N
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     temporary = Path(name)
-    backup_temporary: Path | None = None
     try:
         with os.fdopen(fd, "wb") as stream:
             torch.save(payload, stream)
             stream.flush()
             os.fsync(stream.fileno())
         if keep_previous and path.exists():
-            fd, backup_name = tempfile.mkstemp(prefix=f".{path.name}.previous.", dir=path.parent)
-            backup_temporary = Path(backup_name)
-            with os.fdopen(fd, "wb") as destination, path.open("rb") as source:
-                shutil.copyfileobj(source, destination)
-                destination.flush()
-                os.fsync(destination.fileno())
-            os.replace(backup_temporary, path.with_name(path.name + ".previous"))
+            atomic_checkpoint_link(path, path.with_name(path.name + ".previous"))
         os.replace(temporary, path)
         _sync_directory(path.parent)
     finally:
         temporary.unlink(missing_ok=True)
-        if backup_temporary is not None:
-            backup_temporary.unlink(missing_ok=True)
 
 
 def atomic_json(payload: Any, path: str | Path) -> None:
@@ -146,6 +138,23 @@ def atomic_copy(source: str | Path, destination: str | Path, *, immutable: bool 
         _sync_directory(destination.parent)
     finally:
         Path(name).unlink(missing_ok=True)
+
+
+def atomic_checkpoint_link(source: str | Path, destination: str | Path) -> None:
+    """Snapshot an atomically replaced checkpoint; its inode is never overwritten in place."""
+    source, destination = Path(source), Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=f".{destination.name}.", dir=destination.parent) as tmp:
+        link = Path(tmp) / "snapshot"
+        try:
+            os.link(source, link)
+        except OSError as error:
+            if error.errno not in (errno.EXDEV, errno.EPERM, errno.EOPNOTSUPP, errno.EMLINK):
+                raise
+            atomic_copy(source, destination, immutable=False)
+            return
+        os.replace(link, destination)
+        _sync_directory(destination.parent)
 
 
 def mark_complete(

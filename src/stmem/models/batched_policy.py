@@ -722,9 +722,15 @@ def batch_context(
     perceiver=False,
     progress=None,
     packed_batch=None,
+    tree_positions=None,
 ):
     """Encode/pack all examples, then adapt padded tokens with batched GEMMs."""
     device = policy.device
+    if tree_positions is not None and (
+        packed_batch is None or evidences is not None or record_lists is not None
+        or perceiver or not policy.history_enabled
+    ):
+        raise ValueError("Scratch TREE selection requires freshly encoded packed history")
     if packed_batch is not None:
         if len(packed_batch.metadata) != len(decisions):
             raise ValueError("Packed inputs must contain one entry per decision")
@@ -820,6 +826,14 @@ def batch_context(
         ],
         dim=1,
     )
+    if evidences is None:
+        leaf_counts = history.valid.sum(dim=1)
+    else:
+        leaf_counts = torch.tensor([len(e.archive.leaves) for e in evidences], device=device)
+    if tree_positions is not None:
+        from stmem.models.random_tree_batch import random_tree_bank
+
+        history = random_tree_bank(policy, history, packed_batch, tree_positions)
     history_tokens = history.adapt(policy.adapter)
     history_valid = history.valid
     bias = (
@@ -840,12 +854,7 @@ def batch_context(
         torch.cat([current_tokens, history_tokens], dim=1),
         torch.cat([current_bias, bias], dim=1),
         {
-            "history_leaves": history.valid.sum(dim=1)
-            if evidences is None
-            else torch.tensor(
-                [len(e.archive.leaves) for e in evidences],
-                device=device,
-            ),
+            "history_leaves": leaf_counts,
             "history_context_tokens": history_valid.sum(dim=1),
             "current_visual_tokens": current.valid.sum(dim=1),
         },

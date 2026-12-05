@@ -34,6 +34,7 @@ from stmem.training.runtime import (
     environment_manifest,
 )
 from stmem.training.checkpoints import (
+    atomic_checkpoint_link,
     atomic_save,
     atomic_json,
     capture_rng,
@@ -125,6 +126,16 @@ def train_policy(
     continue_to_step=None,
 ):
     validate_config(cfg)
+    if "tree_refinement_candidates" in cfg["training"]:
+        settings = cfg["training"]
+        count = settings["tree_refinement_candidates"]
+        if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= 8:
+            raise ValueError("training.tree_refinement_candidates must be an integer from 1 to 8")
+        mixture = {family.lower(): weight for family, weight in settings["context_mix"].items() if weight}
+        if count > 1 and (stage != "compact" or mixture != {"tree": 1.0} or cfg["model"]["decoder"] != "flow"
+                          or settings.get("student_initialization", "teacher") != "teacher"
+                          or not settings.get("hierarchy_cache_root") or settings.get("utility_study")):
+            raise ValueError("Best-of-K requires an indexed compact flow student with an exclusive random TREE sampler")
     if resume and fork_from:
         raise ValueError("Choose either resume or fork_from, not both")
     if train_until_stopped and (stage != "teacher" or not resume):
@@ -160,6 +171,7 @@ def train_policy(
         cfg,
         directory,
         job_type=stage,
+        name=cfg.get("tracking", {}).get("name"),
         rank=rank,
         resume=bool(resume),
         metadata={
@@ -274,10 +286,11 @@ def _train_policy(
         )
     dependencies = {}
     cache = None
-    cached_compact = stage == "compact"
+    scratch_tree = cfg["training"].get("student_initialization") == "scratch"
+    cached_compact = stage == "compact" and not scratch_tree
     packed_hierarchy = cached_compact and bool(cfg["training"].get("hierarchy_cache_root"))
     normalizer_seconds = None
-    if stage != "teacher":
+    if stage != "teacher" and not scratch_tree:
         startup_progress("dependencies_loading")
         teacher = dependency(cfg, "teacher")
         validate_selection(teacher, debug=cfg.get("debug", False) and data.synthetic)
@@ -318,8 +331,10 @@ def _train_policy(
                         if key not in parent["model"] or not torch.equal(value, parent["model"][key]):
                             raise ValueError(f"Study initialization changed frozen tensor {key}")
                 policy.load_state_dict(parent["model"])
+                del parent
                 policy.freeze_encoders()
                 dependencies["study_initialization"] = study["initialization_sha256"]
+        del initial  # The accepted teacher's optimizer tensors are never used by the student.
         # Frozen training uses final encoder outputs, not CLIP descriptor I/O.
         feature_io_enabled = False
         feature_io_settings.update(active=False, pinned_host_buffers=False, asynchronous_transfer=False)
@@ -370,6 +385,8 @@ def _train_policy(
         "sampler": data.sampler_version,
         "rank_assignment": "rotating_rank_v1",
     }
+    track_best_loss = cfg["training"].get("save_best_loss", False)
+    best_loss = None
     fork = None
     continuation = None
     if resume or fork_from:
@@ -403,10 +420,14 @@ def _train_policy(
         scheduler.load_state_dict(saved["scheduler"])
         scaler.load_state_dict(saved["scaler"])
         start = saved["step"]
+        best_loss = saved.get("best_training_loss")
         restore_rng(saved["rng_by_rank"][rank])
+        del saved
         if steps is not None and start > steps:
             raise ValueError("Resume checkpoint is beyond the intended optimizer-step budget")
     directory = run_dir(cfg, stage)
+    revision = source_revision()
+    environment = environment_manifest()
     if rank == 0:
         directory.mkdir(parents=True, exist_ok=True)
         if not resume and (directory / "last.pt").exists():
@@ -416,11 +437,11 @@ def _train_policy(
         atomic_json(cfg, directory / "config.json")
         atomic_json(
             {
-                "source": source_revision(),
+                "source": revision,
                 "provenance": provenance,
                 "precision": precision,
                 "device": str(device),
-                "environment": environment_manifest(),
+                "environment": environment,
                 "synthetic": data.synthetic,
                 "logging": logging,
                 "checkpointing": checkpointing,
@@ -433,6 +454,20 @@ def _train_policy(
             },
             directory / "manifest.json",
         )
+    rollout_settings = cfg["training"].get("periodic_rollouts", {})
+    rollouts_enabled = rollout_settings.get("enabled", False)
+    rollouts = None
+    if rank == 0 and rollouts_enabled:
+        from stmem.training.periodic_rollouts import PeriodicRollouts
+
+        family = next(iter(cfg["training"]["context_mix"]))
+        rollouts = PeriodicRollouts(cfg, directory, tracker, family=family)
+        resources.callback(rollouts.close)
+        if resume and start and start % rollouts.every_steps == 0:
+            rollouts.maybe_start(start, resume)
+    if rank == 0 and resume and best_loss and best_loss["step"] == start:
+        # A stop may fall between replacing last.pt and promoting this update.
+        atomic_checkpoint_link(resume, directory / "best_loss.pt")
     # Empty historical banks/all-invalid points legitimately leave modality
     # encoders unused. Availability also changes between decisions and ranks.
     forward_policy = policy
@@ -466,7 +501,7 @@ def _train_policy(
             "model/parameters": sum(p.numel() for p in policy.parameters()),
             "model/trainable_parameters": sum(p.numel() for p in policy.parameters() if p.requires_grad),
             "provenance": provenance,
-            "environment": environment_manifest(),
+            "environment": environment,
             "logging": logging,
             "training/checkpointing": checkpointing,
             "training/feature_io": feature_io_settings,
@@ -567,8 +602,8 @@ def _train_policy(
                 "stage": stage,
                 "config": cfg,
                 "provenance": provenance,
-                "source": source_revision(),
-                "environment": environment_manifest(),
+                "source": revision,
+                "environment": environment,
                 "tracking": dict(tracker.identity),
                 "logging": logging,
                 "checkpointing": checkpointing,
@@ -576,13 +611,15 @@ def _train_policy(
                 "fork": fork,
                 "continuation": continuation,
             }
+            if track_best_loss:
+                payload["best_training_loss"] = best_loss
             atomic_save(payload, directory / "last.pt")
             tracker.checkpoint(directory / "last.pt", step)
             if candidate:
                 path = directory / f"step_{step:08d}.pt"
                 if path.exists():
                     raise FileExistsError(f"Immutable candidate already exists: {path}")
-                atomic_save(payload, path, keep_previous=False)
+                atomic_checkpoint_link(directory / "last.pt", path)
 
     step = start
     consecutive_overflows = 0
@@ -594,6 +631,8 @@ def _train_policy(
         local_loss = torch.zeros((), device=device)
         update_leaves = torch.zeros((), device=device, dtype=torch.long)
         context_tokens = torch.zeros((), device=device, dtype=torch.long)
+        refinement_totals = (torch.zeros(2, device=device)
+                             if cfg["training"].get("tree_refinement_candidates", 1) > 1 else None)
         history_lengths = []
         data_loading_seconds = 0.0
         worker_load_seconds = 0.0
@@ -688,6 +727,7 @@ def _train_policy(
                             return_stats=True,
                             progress=progress,
                             packed_batch=packed,
+                            **({"tree_positions": batch_positions} if scratch_tree else {}),
                         )
                     loss = masked_mse(prediction, target, valid)
                     if study:
@@ -708,6 +748,9 @@ def _train_policy(
             local_loss += loss.detach() * weight
             update_leaves += stats["history_leaves"].sum()
             context_tokens += stats["history_context_tokens"].sum()
+            if refinement_totals is not None:
+                refinement_totals[0] += stats["refinement_candidates"].sum()
+                refinement_totals[1] += stats["refinement_loss_advantage"].sum()
             progress.update("microbatch_complete", examples_completed_rank=local_index + len(decisions))
         records_seen += update_leaves
         progress.update("optimizer_step")
@@ -756,20 +799,37 @@ def _train_policy(
             or stopped
             or current_step == steps
         )
-        if checkpoint_due:
-            progress.update("checkpoint")
-            save(current_step, retain_checkpoint)
-        if (
+        log_due = (
             current_step == start + 1
             or current_step % logging["log_every"] == 0
             or stopped
             or current_step == steps
-        ):
-            progress.update("logging")
+        )
+        if log_due or track_best_loss:
             loss_tensor = local_loss.detach().clone()
             if world > 1:
                 torch.distributed.all_reduce(loss_tensor)
                 loss_tensor /= world
+        improved = False
+        if track_best_loss:
+            value = float(loss_tensor)
+            improved = best_loss is None or value < best_loss["loss"]
+            if improved:
+                best_loss = {"loss": value, "step": current_step}
+        rollout_due = rollouts_enabled and current_step % rollout_settings.get("every_steps", 2000) == 0
+        if rollouts:
+            rollouts.poll(current_step)
+        if checkpoint_due or improved or rollout_due:
+            progress.update("checkpoint")
+            save(current_step, retain_checkpoint)
+            if rank == 0 and improved:
+                atomic_checkpoint_link(directory / "last.pt", directory / "best_loss.pt")
+                tracker.summary({"checkpoint/best_training_loss": best_loss["loss"],
+                                 "checkpoint/best_training_loss_step": current_step})
+        if rollouts and rollout_due and not stopped:
+            rollouts.maybe_start(current_step, directory / "last.pt")
+        if log_due:
+            progress.update("logging")
             feature_metrics = {}
             if feature_io_enabled:
                 io = feature_io_metrics()
@@ -804,6 +864,14 @@ def _train_policy(
                     "data_wait_seconds_max_rank": wait_max,
                     "step_seconds_max_rank": step_max,
                 }
+                if refinement_totals is not None:
+                    if world > 1:
+                        torch.distributed.all_reduce(refinement_totals)
+                    candidate_count, advantage = (refinement_totals / batch).tolist()
+                    cache_metrics.update(
+                        refinement_distinct_candidates_mean=candidate_count,
+                        refinement_discovery_mean_minus_selected_mse=advantage,
+                    )
                 if packed_hierarchy:
                     # Worker component times are overlapping background effort,
                     # not additive wall-time contributions to the update.
@@ -876,7 +944,7 @@ def _train_policy(
             # next update while it observes the same completed optimizer state.
             if world > 1:
                 torch.distributed.barrier()
-        partial_stop = stopped and (steps is None or current_step < steps)
+        partial_stop = stopped and (steps is None or current_step < steps or rollout_due)
         if checkpoint_due and not partial_stop:
             progress.update("scene_diagnostics")
             scenes.log(current_step)
@@ -897,6 +965,12 @@ def _train_policy(
                 torch.distributed.destroy_process_group()
             return 75  # afterok dependencies must remain blocked
         step = current_step
+    if world > 1:
+        torch.distributed.destroy_process_group()
+    if rollouts and not rollouts.finish(step):
+        atomic_json({"status": "checkpointed_partial", "step": step, "pending_rollout": True,
+                     "checkpoint": str(directory / "last.pt")}, directory / "partial.json")
+        return 75
     if rank == 0:
         mark_complete(
             directory / "complete.json",
@@ -922,8 +996,6 @@ def _train_policy(
         tracker.summary(
             {"checkpoint/sha256": json.loads((directory / "complete.json").read_text())["checkpoint_sha256"]}
         )
-    if world > 1:
-        torch.distributed.destroy_process_group()
     progress.update("complete", optimizer_steps_completed=steps)
     return 0
 

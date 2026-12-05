@@ -358,6 +358,9 @@ def main():
         cfg = load_config(args.config)
         checkpoint_state = load_checkpoint(args.checkpoint)
         checkpoint_cfg = checkpoint_state["config"]
+        checkpoint_stage = checkpoint_state.get("stage")
+        checkpoint_step = checkpoint_state.get("step")
+        del checkpoint_state  # The supervisor only needs headers while simulators run.
         if args.router_checkpoint:
             router_header = load_checkpoint(args.router_checkpoint)
             if router_header.get("schema") in ("utility_router_checkpoint_v1", "utility_router_ppo_checkpoint_v1"):
@@ -372,7 +375,7 @@ def main():
                 cfg["evaluation"]["utility_routing"] = settings
         validate_selection_protocol(
             args.method, args.selection_family, args.router_checkpoint,
-            checkpoint_stage=checkpoint_state.get("stage"), split=args.split,
+            checkpoint_stage=checkpoint_stage, split=args.split,
         )
         cfg, execution_override = evaluation_execution_config(
             checkpoint_cfg, cfg, execute_actions=args.execute_actions, split=args.split,
@@ -399,6 +402,8 @@ def main():
         }
         if execution_override is not None:
             manifest["execution_override"] = execution_override
+        if cfg["evaluation"].get("validation_episode_total") is not None:
+            manifest["policy_checkpoint_step"] = int(checkpoint_step)
         manifest = json.loads(json.dumps(manifest))
         manifest = save_manifest(output, manifest, resume=args.resume)
         # A stored config is an immutable input, not a file to update on resume.
@@ -410,7 +415,7 @@ def main():
                      "active_workers": len(workers), "requested_workers": requested}, output / "allocation.json")
         print(json.dumps({"event": "parallel_evaluation_started", "workers": len(workers),
                           "gpus": len(devices), "episodes": len(all_planned), "output": str(output)}), flush=True)
-        selection_label = (f"-random-selection-step{checkpoint_state['step']}"
+        selection_label = (f"-random-selection-step{checkpoint_step}"
                            if args.selection_family is not None else "")
         with RunTracker(cfg, output, job_type="evaluation",
                         name=f"{args.method}{selection_label}-{args.split}-seed{cfg['seed']}-parallel",

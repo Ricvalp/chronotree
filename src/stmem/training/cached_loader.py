@@ -67,6 +67,8 @@ class LoadedCachedBatch:
     hierarchy_read_bytes: int = 0
     hierarchy_enabled: bool = False
     study_contexts: tuple[dict, ...] = ()
+    refinement_rows: torch.Tensor | None = None  # [number of proposals in batch, history budget], -1 pad
+    refinement_counts: tuple[int, ...] = ()
 
     def pin_memory(self):
         def bank(value):
@@ -79,6 +81,7 @@ class LoadedCachedBatch:
                 "target_chunk", "target_valid", "text", "current_state", "clocks", "history_leaf_counts"
             )},
             current=bank(self.current), history=bank(self.history),
+            refinement_rows=self.refinement_rows.pin_memory() if self.refinement_rows is not None else None,
         )
 
 
@@ -387,6 +390,7 @@ class CachedPolicyDataset(Dataset):
         policy = SimpleNamespace(config=self.data.cfg, device=torch.device("cpu"))
         current, history, text, decisions, leaves = [], [], [], [], []
         study_contexts = []
+        refinement_rows, refinement_counts = [], []
         load_seconds = cache_seconds = context_seconds = pack_seconds = 0.0
         hierarchy_read_seconds = hierarchy_select_seconds = hierarchy_residual_seconds = 0.0
         hierarchy_read_bytes = 0
@@ -410,6 +414,9 @@ class CachedPolicyDataset(Dataset):
                 context_seconds += prepared.selection_seconds
                 if prepared.study_context is not None:
                     study_contexts.append(prepared.study_context)
+                if prepared.refinement_rows:
+                    refinement_rows.extend(prepared.refinement_rows)
+                    refinement_counts.append(len(prepared.refinement_rows))
                 continue
             evidence = reader.evidence(decision)
             cache_seconds += time.perf_counter() - started
@@ -445,6 +452,9 @@ class CachedPolicyDataset(Dataset):
             hierarchy_select_seconds=hierarchy_select_seconds, hierarchy_residual_seconds=hierarchy_residual_seconds,
             hierarchy_read_bytes=hierarchy_read_bytes,
             study_contexts=tuple(study_contexts),
+            refinement_rows=(pad_sequence(refinement_rows, batch_first=True, padding_value=-1)
+                             if refinement_rows else None),
+            refinement_counts=tuple(refinement_counts),
         )
         result.pack_seconds = pack_seconds + time.perf_counter() - started
         return result

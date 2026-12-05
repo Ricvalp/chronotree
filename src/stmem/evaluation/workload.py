@@ -10,6 +10,17 @@ def planned_episodes(cfg, count=None):
     tasks = cfg["data"]["tasks"]
     if not tasks or len(tasks) != len(set(tasks)):
         raise ValueError("Evaluation task list must be nonempty and contain no duplicates")
+    total = cfg["evaluation"].get("validation_episode_total")
+    if total is not None:
+        if cfg["evaluation"].get("split") != "val":
+            raise ValueError("A fixed total panel is validation-only")
+        if type(total) is not int or not len(tasks) <= total <= 50 * len(tasks):
+            raise ValueError("Validation episode total must cover every task with at most 50 episodes each")
+        per_task, extra = divmod(total, len(tasks))
+        if count != per_task + bool(extra):
+            raise ValueError("episode_count must match the largest task count in the total panel")
+        return [(task, episode) for index, task in enumerate(tasks)
+                for episode in range(per_task + int(index < extra))]
     return [(task, episode) for task in tasks for episode in range(count)]
 
 
