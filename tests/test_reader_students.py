@@ -28,6 +28,7 @@ def test_four_independent_allocations_and_scratch_only_retry(launcher, monkeypat
         reader_students.ready_plan(plan["startup_plan"])
         script = Path(plan["script"])
         subprocess.run(["bash", "-n", script], check=True)
+        assert "#SBATCH --time=72:00:00" in script.read_text()
         assert "#SBATCH --gres=gpu:b200:2" in script.read_text()
         assert "--nproc-per-node=2" in script.read_text()
         assert "--exclusive" not in script.read_text()
@@ -40,7 +41,8 @@ def test_four_independent_allocations_and_scratch_only_retry(launcher, monkeypat
         assert cfg["model"]["budgets"] == [128]
         assert cfg["model"]["visual_features"] == launcher.cfg["model"]["visual_features"]
         assert cfg["model"]["visual_features"]["mode"] == "clip_rn50_layer1"
-        assert training["checkpoint_steps"] == list(range(10000, 100001, 10000))
+        assert training["steps"] == training["schedule_steps"] == 200_000
+        assert training["checkpoint_steps"] == list(range(10_000, 200_001, 10_000))
         assert training["periodic_rollouts"]["episodes"] == 200 and training["periodic_rollouts"]["every_steps"] == 2000
         assert bool(plan["teacher"]) == (arm != "tree_scratch")
         if arm == "tree_scratch":

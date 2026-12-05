@@ -229,7 +229,7 @@
     "configs/teacher_fv_prop_10hz.yaml": "0cd5369a3f021aae9f101705b2b65112a50d8eebf84c4dda1fc8158939564a24",
     "hpc/cache_hierarchy.py": "5d687e928add05cc205a05c34b3863d4a8db62294ce5bdc2d9e94a4dcc08a16f",
     "hpc/evaluate.py": "567eb74173fa359e788cab822ec625576683817ea3bfa00aeee54c29151e1633",
-    "hpc/reader_students.py": "bcc3d92bc44659db77f0ce01f3bd8244cccca28aa6e0cd83556ea9c25450945a",
+    "hpc/reader_students.py": "f6218e70f5c2718b097f8ce39fedc09d35c8e1d7f087800a79a3d9494a895f61",
     "hpc/router_architectures.py": "1fa0a96691100267bd5e0680be0ab31f62a4ded7220e4cc46093e83523d2bc7d",
     "hpc/student_utility.py": "fab684a03eb64209d0d6671b9d5add7f284a017fcecb6906a0508de1a42d150e",
     "hpc/train_compact.py": "ae66ffbfeae1a66deb0195e9710620a4e1f804bdf98aedf9e58e9a919dfd5c91",

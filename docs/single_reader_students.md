@@ -22,7 +22,7 @@ cd /hpc/home/phi/rvalperga/chronotree
 .venv/bin/python hpc/reader_students.py --site hpc/site_b200_4gpu.env --submit
 ```
 
-The jobs are independent. Each requests 2 B200s on `aiq`, 64 CPUs, 192 GB of host memory and up to 48 hours. The default horizon is 100,000 optimizer updates. Both GPUs train using DDP. The scratch microbatch is 4 per GPU with gradient accumulation and encoder activation checkpointing. The frozen arms use a microbatch of up to 64 per GPU. The existing prepared point clouds, CLIP descriptor files, teacher-specific token caches and revision-level alignment evidence can all be reused.
+The jobs are independent. Each requests 2 B200s on `aiq`, 64 CPUs, 192 GB of host memory and up to 72 hours. Each student trains for 200,000 total optimizer updates across allocations, with learning-rate decay scheduled to that endpoint. Both GPUs train using DDP. The scratch microbatch is 4 per GPU with gradient accumulation and encoder activation checkpointing. The frozen arms use a microbatch of up to 64 per GPU. The existing prepared point clouds, CLIP descriptor files, teacher-specific token caches and revision-level alignment evidence can all be reused.
 
 The default campaign is `reader_students_140k`. Use `--dry-run` to render and inspect the four scripts, or `--arms tree_scratch` to run a single arm. After a walltime stop, repeat the original command with `--resume --submit`. Active and complete arms are skipped. Scientific settings and the source revision fingerprint are checked on repeat submissions. If you rendered the earlier XYZRGB-only scratch arm, use a fresh name such as `--name reader_students_140k_clip` for the corrected run.
 
