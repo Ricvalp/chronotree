@@ -56,6 +56,8 @@ cd /hpc/home/phi/rvalperga/chronotree
 | `a2a_05` | TREE | Trainable | 128 | 2 H200s on `gpuq` |
 | `a2a_06` | FLAT | Trainable | 128 | 2 H200s on `gpuq` |
 
+If a retry repeatedly gets the same unavailable GPUs, pass `--exclude <node>` on that arm's submission. For example, `--arms a2a_04 --resume --exclude ainode04 --submit` requests a new allocation and records the exclusion in its attempt plan. The launcher loads `last.pt` if present or starts at student step zero if startup failed before a checkpoint.
+
 Each allocation requests 36 hours, with a training target of 200k updates. The pretrained CLIP feature extractor and teacher text encoder stay frozen in every run. When the point-cloud tokenizer is trainable, the optimizer updates its CLIP feature projection and point-cloud encoder alongside the policy. Those students encode the observed points with their current weights at training and validation time. The frozen arms reuse the accepted teacher's encoded cache. The live arms use a per-GPU microbatch of 4 and the frozen arms use 64. Use `--dry-run` in place of `--submit` to render the plans or `--arms a2a_03 a2a_04` in place of `--a2a` to select a subset.
 
 ## Training diagnostics and paired router validation

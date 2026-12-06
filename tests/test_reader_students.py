@@ -130,6 +130,20 @@ def test_six_fresh_teacher_students_submit_independent_jobs(launcher, monkeypatc
         assert panel["router_evaluation"] and panel["episodes"] == 200 and panel["every_steps"] == 2000
         subprocess.run(["bash", "-n", script], check=True)
 
+    # Retry only the failed step-zero allocation, retaining the original receipt chain.
+    monkeypatch.setattr(reader_students, "active_user_job_ids", set)
+    script = submitted[3]
+    original_plan = json.loads((script.parent / "plan.json").read_text())
+    assert "--exclude" not in script.read_text()
+    reader_students.main([*args, "--arms", "a2a_04", "--resume", "--exclude", "ainode04", "--submit"])
+    assert len(submitted) == 7 and submitted[-1] == script
+    retry = json.loads((script.parent / "plan.json").read_text())
+    assert retry["exclude"] == "ainode04" and "#SBATCH --exclude=ainode04\n" in script.read_text()
+    assert retry["resume"] is None and retry["config_sha256"] == original_plan["config_sha256"]
+    assert json.loads((script.parent / "submitted.json").read_text())["previous_job_id"] == "104"
+    assert retry["startup_plan"] != original_plan["startup_plan"]
+    reader_students.ready_plan(retry["startup_plan"])
+
 
 def test_upgrade_preserves_original_checkpoint_config_and_active_jobs(launcher, monkeypatch):  # noqa: F811
     args = ["--site", str(launcher.site), "--cache-name", "memory_fv_seed0", "--name", "migration",

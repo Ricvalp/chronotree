@@ -273,6 +273,8 @@ def render_script(plan, site, cfg, *, startup_module="hpc.train_compact"):
         "error": str(Path(plan["logs"]) / "%x_%j.err"),
         "chdir": code_root, "signal": "B:USR1@180",
     }
+    if plan.get("exclude"):
+        directives["exclude"] = plan["exclude"]
     for key in ("ACCOUNT", "QOS", "CONSTRAINT"):
         if site.get("STMEM_" + key):
             directives[key.lower()] = site["STMEM_" + key]

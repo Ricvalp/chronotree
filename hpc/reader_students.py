@@ -18,6 +18,7 @@ if str(REPO) not in sys.path:
 from hpc.plan import active_user_job_ids, positive_integer, read_site, resolved_config, save_json, sha256, source_hash  # noqa: E402
 from hpc.profile_memory import absolute_path, profile_name, walltime  # noqa: E402
 from hpc.train_compact import inspect_cache, inspect_hierarchy, inspect_selected_teacher, read_json, render_script, require_hash  # noqa: E402
+from hpc.utility_jobs import validate_resources  # noqa: E402
 from stmem.config import digest, run_dir, validate_config  # noqa: E402
 from stmem.data.hierarchy_cache import default_hierarchy_root  # noqa: E402
 from stmem.vision.frozen import resolve_visual_features  # noqa: E402
@@ -165,6 +166,9 @@ def launch(repo, site, args, arm, cfg, teacher, fingerprint):
                     scratch_no_recompute=arm in SCRATCH_BUDGETS and args.scratch_no_recompute)
         if arm in A2A_ARMS:
             plan["job_name"] = arm
+        if args.exclude:
+            validate_resources(plan["partition"], "h200" if h200 else "b200", args.exclude)
+            plan["exclude"] = args.exclude
         plan["startup_plan"] = str(generated / "attempts" / (digest(plan)[:24] + ".json"))
         save_json(Path(plan["startup_plan"]), plan)
         save_json(generated / "plan.json", plan)
@@ -208,6 +212,7 @@ def main(argv=None):
     parser.add_argument("--router-fit-states", type=positive_integer, default=256,
                         help="Number of fitting demonstration decisions relabeled per student snapshot")
     parser.add_argument("--walltime", type=walltime, help="Defaults to 36h for a2a jobs and 72h for the original jobs")
+    parser.add_argument("--exclude", help="Comma-separated Slurm node names to avoid for this allocation")
     args = parser.parse_args(argv)
     if args.a2a:
         args.arms = tuple(A2A_ARMS)
