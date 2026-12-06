@@ -15,8 +15,10 @@ from stmem.training.periodic_rollouts import PeriodicRollouts, read_json
 
 @pytest.fixture
 def sidecar(tmp_path, monkeypatch):
-    cfg = {"stage": "compact", "training": {"periodic_rollouts": {"enabled": True}},
-           "model": {"horizon": 16, "budget": 128}, "evaluation": {"seed": 1701},
+    cfg = {"stage": "compact", "seed": 0, "training": {"context_mix": {"tree": 1.0},
+                                                        "periodic_rollouts": {"enabled": True}},
+           "model": {"horizon": 16, "flow_steps": 8, "budget": 128}, "evaluation": {"seed": 1701},
+           "labels": {"seed": 2026, "split_fraction": 0.8},
            "data": {"tasks": list(TASKS)}}
     runner = PeriodicRollouts(cfg, tmp_path, Mock(), family="tree")
     runner._spawn = Mock(side_effect=lambda lease: Mock(pid=42, poll=Mock(return_value=None)))
@@ -160,3 +162,153 @@ def test_warning_during_final_drain_retains_snapshot_for_next_allocation(sidecar
     assert sidecar.finish(2000) is False
     assert read_json(sidecar.pending_path)["step"] == 2000
     assert (sidecar._panel() / "checkpoint.pt").is_file()
+
+
+def fitted(runner):
+    directory = runner._panel() / "routers"
+    directory.mkdir()
+    hashes = {}
+    for step in (5000, 10000):
+        router = directory / f"step_{step:08d}.pt"
+        router.write_text(f"synthetic-router-{runner.pending}-{step}")
+        hashes[str(step)] = file_sha256(router)
+    atomic_json({"status": "complete", "student_sha256": file_sha256(runner._panel() / "checkpoint.pt"),
+                 "router_sha256": hashes}, directory / "fit.json")
+    runner.process.poll.return_value = 0
+
+
+def completed_packet_eval(runner, successes):
+    panel = runner._panel()
+    output = runner._output()
+    manifest = output / "manifest.json"
+    atomic_json({"policy_checkpoint_step": runner.pending,
+                 "policy_checkpoint_sha256": file_sha256(panel / "checkpoint.pt"),
+                 "config": {"model": {"execute": 8}, "evaluation": {"seed": 1701, "utility_routing": {
+                     "controller": "packet", "selection": "random" if runner.phase == "random_packet" else "learned"}}},
+                 "method": "TREE", "budget": 128, "planned": runner.planned, "split": "val",
+                 "checkpoints": {str(runner._router()): file_sha256(runner._router())}}, manifest)
+    atomic_json({"status": "complete", "manifest_sha256": file_sha256(manifest)}, output / "complete.json")
+    atomic_json({"status": "complete", "macro_success": successes / runner.episodes,
+                 "overall": {"complete": True, "recorded": runner.episodes, "planned": runner.episodes,
+                             "errors": 0, "timeouts": 0, "successes": successes,
+                             "success_rate": successes / runner.episodes}}, output / "summary.json")
+    runner.process.poll.return_value = 0
+
+
+def test_serial_matched_router_panels_resume_and_retain_only_winning_pairs(sidecar):
+    cfg = sidecar.cfg
+    cfg["training"]["periodic_rollouts"]["router_evaluation"] = True
+    runner = PeriodicRollouts(cfg, sidecar.directory, Mock(), family="tree")
+    runner._spawn = sidecar._spawn
+    for step, outcomes in [(2000, (25, 30, 40)), (6000, (28, 35, 38))]:
+        snapshot(runner, step)
+        assert runner.phase == "fit"
+        assert "stmem.training.periodic_router_fit" in runner._command()
+        fitted(runner)
+        runner.poll(step + 1)
+        if step == 2000:
+            # Training advanced to another due step during validation; never queue it.
+            snapshot(runner, 4000)
+            assert read_json(runner.root / "step_00004000/result.json")["status"] == "skipped_busy"
+        for phase, successes in zip(("random_packet", "router_5k", "router_10k"), outcomes, strict=True):
+            assert runner.phase == phase
+            runner.poll(step + 2)
+            command = runner._command()
+            assert command[command.index("--packet-selection") + 1] == ("random" if phase == "random_packet" else "learned")
+            assert command[command.index("--num-gpus") + 1] == "1"
+            assert command[command.index("--checkpoint") + 1] == str(runner._panel() / "checkpoint.pt")
+            assert command[command.index("--router-checkpoint") + 1] == str(runner._router())
+            completed_packet_eval(runner, successes)
+            if phase == "router_5k":
+                # A restart after the child finishes must consume its durable manifest.
+                runner = PeriodicRollouts(cfg, runner.directory, runner.tracker, family="tree")
+                runner._spawn = sidecar._spawn
+            runner.poll(step + 3)
+            row = runner.tracker.log.call_args.args[0]
+            assert row["rollout/checkpoint_step"] == step
+            assert row[f"rollout/{phase}_success_rate"] == successes / 200
+        assert runner.pending is None
+        assert read_json(runner.root / f"step_{step:08d}/result.json")["status"] == "complete"
+    for endpoint, best in (("5k", 6000), ("10k", 2000)):
+        result = read_json(runner.directory / f"best_router_{endpoint}.json")
+        assert result["step"] == best
+        assert file_sha256(runner.directory / result["student_path"]) == result["checkpoint_sha256"]
+        assert file_sha256(runner.directory / result["router_path"]) == result["router_sha256"]
+    assert len(list(runner.root.rglob("router.pt"))) == 2
+    assert not list(runner.root.glob("step_*/routers/*.pt"))
+    assert not list(runner.root.glob("step_*/checkpoint.pt"))
+
+
+def test_interrupted_fit_relaunches_for_same_frozen_student(sidecar, monkeypatch):
+    cfg = sidecar.cfg
+    cfg["training"]["periodic_rollouts"]["router_evaluation"] = True
+    runner = PeriodicRollouts(cfg, sidecar.directory, Mock(), family="tree")
+    runner._spawn = sidecar._spawn
+    snapshot(runner, 2000)
+    # The walltime signal wrapper records the warning before the allocation is stopped.
+    stop = runner.directory / "old-allocation.stop"
+    stop.touch()
+    monkeypatch.setenv("STMEM_STOP_FILE", str(stop))
+    runner.process.poll.return_value = -15
+    assert not runner.finish(2010)
+    runner.close()
+    assert read_json(runner.pending_path) == {"step": 2000, "phase": "fit"}
+    sha = file_sha256(runner._panel() / "checkpoint.pt")
+    monkeypatch.setenv("STMEM_STOP_FILE", str(runner.directory / "new-allocation.stop"))
+    resume = PeriodicRollouts(cfg, sidecar.directory, Mock(), family="tree")
+    resume._spawn = sidecar._spawn
+    resume.poll(2011)
+    assert resume.phase == "fit" and resume.process.pid == 42
+    assert sha == file_sha256(resume._panel() / "checkpoint.pt")
+
+
+@pytest.mark.parametrize("fail_fit", [False, True])
+def test_one_off_evaluation_lifecycle_and_duplicate_launch(sidecar, monkeypatch, fail_fit):
+    """Run the standalone entry point with a synthetic checkpoint, stub SDK and simulator."""
+    import fcntl
+    import runpy
+    import torch
+    import wandb
+
+    step = 190000
+    cfg = sidecar.cfg
+    cfg["tracking"] = {"enabled": True, "mode": "offline"}
+    checkpoint = sidecar.directory / "standalone.pt"
+    torch.save({"config": cfg, "stage": "compact", "step": step}, checkpoint)
+    evaluate = runpy.run_path(str(Path(__file__).parents[1] / "scripts/evaluate_student_routers.py"))["evaluate"]
+    sdk = Mock(step=0, dir=str(sidecar.directory / "wandb/files"), summary={})
+    init = Mock(return_value=sdk)
+    monkeypatch.setattr(wandb, "init", init)
+    monkeypatch.delenv("WANDB_MODE", raising=False)
+    monkeypatch.setattr("stmem.training.periodic_rollouts.time.sleep", lambda _: None)
+    root = sidecar.directory / "campaign" / f"step_{step:08d}_{file_sha256(checkpoint)[:16]}"
+    root.mkdir(parents=True)
+    with (root / "launch.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(BlockingIOError):
+            evaluate(checkpoint, root.parent)
+    phases = []
+
+    def synthetic_phase(runner, lease):
+        assert lease
+        phases.append(runner.phase)
+        runner.process = Mock(pid=42)
+        if runner.phase == "fit" and fail_fit:
+            runner.process.poll.return_value = 1
+        elif runner.phase == "fit":
+            fitted(runner)
+        else:
+            completed_packet_eval(runner, 40)
+        return runner.process
+
+    monkeypatch.setattr(PeriodicRollouts, "_spawn", synthetic_phase)
+    for _ in range(2):
+        if fail_fit:
+            with pytest.raises(RuntimeError, match="(incomplete|failed)"):
+                evaluate(checkpoint, root.parent)
+        else:
+            assert evaluate(checkpoint, root.parent)["status"] == "complete"
+    assert init.call_count == 1
+    assert phases == (["fit"] if fail_fit else ["fit", "random_packet", "router_5k", "router_10k"])
+    assert read_json(root / "tracking.json")["status"] == ("failed" if fail_fit else "completed")
+    sdk.finish.assert_called_once_with(exit_code=int(fail_fit))

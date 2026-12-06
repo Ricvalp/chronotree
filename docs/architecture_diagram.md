@@ -63,15 +63,18 @@ Expert actions and diffusion noise are supervision only, never router inputs.
 The teacher and compact action head remain frozen. See
 [the launch and interpretation guide](utility_router_pilot.md).
 
-Section 9 shows four compact students with a single reader each. All four use
+Section 9 shows the single-reader compact students. All use
 XYZRGB points with frozen OpenAI CLIP RN50 layer1 descriptors from the front
 and wrist cameras. Three start from the accepted teacher and use its cached
-encoder outputs. The fourth reads the per-point descriptors during training
-and learns its own 256 → 128 projection, point-cloud tokenizer, goal encoder
-and action policy from scratch. Its random TREE frontier partitions freshly
+encoder outputs. The scratch students read the per-point descriptors during training
+and learn their own 256 → 128 projection, point-cloud tokenizer, goal encoder
+and action policy. Their random TREE frontiers use a fixed history budget of
+128 or 512 tokens, depending on the job. Each frontier partitions freshly
 encoded visual leaves. Gradients pass through each region mean to the tokenizer
 and descriptor projection. The CLIP backbone stays frozen during rollouts as well.
-Rollouts for all four use random selection in the training reader family.
+Each specialist validates a random-packet control and two learned packet routers
+from the same 10,000-update router fit. All three use the same student snapshot,
+the student's reader family, and the same 200 validation episodes.
 
 The core teacher runs for 100,000 optimizer updates with effective batch 256.
 Its microbatch setting of 64 is a per-device maximum: four GPUs use 64 decisions

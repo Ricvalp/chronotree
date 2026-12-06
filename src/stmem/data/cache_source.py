@@ -60,11 +60,14 @@ _SELF_PATH = "src/stmem/data/cache_source.py"
 # identical per-frame tensors. Policy/scoring changes occur after encoding.
 # The scratch validation accepts frozen CLIP input descriptors for its own
 # trainable tokenizer. It does not alter the accepted teacher's encoder.
+# The December specialist update prepares scratch-reader cuts on the CPU and
+# adds target-free attention probes and periodic router validation. Those
+# consumers operate after the accepted teacher's leaf selection/encoding.
 # Keep those files protected: this migration accepts only this exact source
 # tree, including config validation, checkpoint I/O and W&B reporting.
-_AUDITED_PROTECTED_SHA256 = "a4f1899d14786210b86daae13c197c8b1cb7081e283a90e0b4b4b5b9c8efb859"
+_AUDITED_PROTECTED_SHA256 = "5ad9172f18fb638eac35df828c9dcfb9061ad80d54c0cb11830ad4a0613be2ad"
 _AUDITED_LEGACY_SHA256 = "9cddd3ea461824003854f5b0c42595f5f1f975224d4f59ca0be72d0e1e83dc34"
-_AUDITED_IMPLEMENTATION_SHA256 = "eee94229cde0210f9158e40dd5ee5c713d107bea578daa88bbc70487b19ee764"
+_AUDITED_IMPLEMENTATION_SHA256 = "5173adf7953e9d45e1378ff7332cc99c4a447e7d75299fe85258f5bb0ec4a026"
 
 
 def _implementation_fingerprint(root: Path) -> str:

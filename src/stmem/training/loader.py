@@ -64,6 +64,10 @@ class _PolicyDataset(Dataset):
         decisions = self.data.sample_positions(positions)
         loaded = time.perf_counter()
         packed = pack_policy_batch(decisions, self.block_size, model_config=self.data.cfg["model"])
+        if self.data.cfg["training"].get("student_initialization") == "scratch":
+            from stmem.models.random_tree_batch import prepare_tree_cut
+
+            packed.tree_cut = prepare_tree_cut(self.data.cfg, packed, positions)
         return LoadedBatch(
             tuple(positions), packed, loaded - started, time.perf_counter() - loaded, os.getpid()
         )
@@ -200,7 +204,7 @@ class PolicyBatchLoader:
                 # iterators. Use its shutdown protocol (also used by __del__)
                 # now, including on safe-stop/errors, rather than waiting for GC.
                 try:
-                    if self.steps is None:
+                    if self.steps is None or self._next_step < self.steps:
                         self._drain_pending(iterator)
                 finally:
                     iterator._shutdown_workers()
@@ -211,8 +215,8 @@ class PolicyBatchLoader:
             self._retry_batches.clear()
 
     def _drain_pending(self, iterator):
-        # An endless sampler always has queued work at shutdown. Stop refilling
-        # it and receive the bounded outstanding tensor transfers before workers
+        # Early finite stops and endless samplers can both have queued work.
+        # Stop refilling and receive the bounded outstanding tensor transfers before workers
         # exit; Torch 2.9 can abort its IPC feeder with transfers still active.
         # Keep cleanup bounded even if a shared-storage read is stuck. This uses
         # the same pinned Torch iterator internals as explicit shutdown above.

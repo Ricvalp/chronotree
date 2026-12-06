@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import subprocess
 
+import pytest
 import torch
 import yaml
 
@@ -22,7 +23,8 @@ def test_four_independent_allocations_and_scratch_only_retry(launcher, monkeypat
     monkeypatch.setattr(reader_students, "inspect_hierarchy", lambda *_: None)
     args = ["--site", str(launcher.site), "--cache-name", "memory_fv_seed0", "--name", "cpu_fixture"]
     reader_students.main(args)
-    for arm in reader_students.ARMS:
+    assert not (launcher.repo / "hpc/generated/cpu_fixture_tree_scratch_b512").exists()
+    for arm in reader_students.DEFAULT_ARMS:
         generated = launcher.repo / "hpc/generated" / f"cpu_fixture_{arm}"
         plan = json.loads((generated / "plan.json").read_text())
         reader_students.ready_plan(plan["startup_plan"])
@@ -32,6 +34,8 @@ def test_four_independent_allocations_and_scratch_only_retry(launcher, monkeypat
         assert "#SBATCH --gres=gpu:b200:2" in script.read_text()
         assert "--nproc-per-node=2" in script.read_text()
         assert "--exclusive" not in script.read_text()
+        assert "--rollout-routers" in script.read_text()
+        assert "--attention-every 10" in script.read_text()
         cfg = yaml.safe_load(Path(plan["config"]).read_text())
         training = cfg["training"]
         assert training["context_mix"] == {"flat" if arm == "flat_random" else "tree": 1.0}
@@ -51,6 +55,64 @@ def test_four_independent_allocations_and_scratch_only_retry(launcher, monkeypat
         assert not (generated / "submitted.json").exists()
     launcher.teacher.unlink()  # Scratch-only render needs no learned weights.
     reader_students.main([*args, "--arms", "tree_scratch", "--resume"])
+
+
+def test_scratch_b512_has_its_own_run_and_uses_512_for_router_fit_and_validation(launcher):
+    from stmem.training.periodic_rollouts import PeriodicRollouts
+
+    launcher.teacher.unlink()
+    name = "budget_comparison"
+    reader_students.main(["--site", str(launcher.site), "--cache-name", "memory_fv_seed0", "--name", name,
+                          "--arms", "tree_scratch_b512", "--scratch-no-recompute", "--dry-run"])
+    generated = launcher.repo / "hpc/generated"
+    run_name = f"{name}_tree_scratch_b512"
+    assert [p.name for p in generated.glob(f"{name}_*")] == [run_name]
+    plan = json.loads((generated / run_name / "plan.json").read_text())
+    cfg = yaml.safe_load(Path(plan["config"]).read_text())
+    assert cfg["tracking"]["name"] == run_name
+    assert plan["teacher"] is None and plan["resume"] is None and plan["scratch_no_recompute"]
+    assert cfg["training"]["student_initialization"] == "scratch"
+    assert cfg["training"]["context_mix"] == {"tree": 1.0}
+    assert cfg["model"]["budgets"] == [512] and cfg["model"]["budget"] == 512
+    manager = PeriodicRollouts(cfg, plan["output"], None, family="tree")
+    protocol = json.loads((manager.root / "protocol.json").read_text())
+    assert protocol["router_fit"]["budget"] == protocol["budget"] == 512
+    manager.pending = 2000
+    for manager.phase in ("random_packet", "router_5k", "router_10k"):
+        command = manager._command()
+        assert command[command.index("--budget") + 1] == "512"
+
+
+def test_upgrade_preserves_original_checkpoint_config_and_active_jobs(launcher, monkeypatch):
+    args = ["--site", str(launcher.site), "--cache-name", "memory_fv_seed0", "--name", "migration",
+            "--arms", "tree_scratch"]
+    reader_students.main(args)
+    generated = launcher.repo / "hpc/generated/migration_tree_scratch"
+    cfg_path = generated / "config.yaml"
+    cfg = yaml.safe_load(cfg_path.read_text())
+    cfg["training"]["attention_every"] = 0
+    cfg["training"]["periodic_rollouts"].pop("router_evaluation")
+    cfg_path.write_text(yaml.safe_dump(cfg))
+    original = cfg_path.read_bytes()
+    signature = reader_students.digest([cfg, reader_students._RANDOM_ONLY_SOURCE, None])
+    receipt = generated / "submitted.json"
+    receipt.write_text(json.dumps({"job_id": "123", "signature": signature}))
+    last = Path(json.loads((generated / "plan.json").read_text())["output"]) / "last.pt"
+    last.parent.mkdir(parents=True, exist_ok=True)
+    last.write_bytes(b"synthetic launcher fixture")
+    prior_plan = (generated / "plan.json").read_bytes()
+    monkeypatch.setattr(reader_students, "active_user_job_ids", lambda: {"123"})
+    upgrade = [*args, "--resume", "--upgrade-monitoring", "--scratch-no-recompute"]
+    reader_students.main(upgrade)
+    assert (generated / "plan.json").read_bytes() == prior_plan
+    monkeypatch.setattr(reader_students, "active_user_job_ids", set)
+    reader_students.main(upgrade)
+    script = (generated / "train.sbatch").read_text()
+    assert "--scratch-no-recompute" in script and "--rollout-routers" in script
+    assert cfg_path.read_bytes() == original
+    receipt.write_text(json.dumps({"job_id": "123", "signature": "another-source-or-teacher"}))
+    with pytest.raises(SystemExit):
+        reader_students.main(upgrade)
 
 
 def test_best_loss_tracks_optimizer_updates_across_resume(cpu_training, cache_input, tmp_path):  # noqa: F811

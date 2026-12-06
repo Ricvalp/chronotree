@@ -111,6 +111,8 @@ SOURCES = [
     "hpc/train_compact.py",
     "hpc/student_utility.py",
     "hpc/reader_students.py",
+    "src/stmem/training/periodic_router_fit.py",
+    "src/stmem/training/periodic_rollouts.py",
     "hpc/cache_hierarchy.py",
     "src/stmem/training/attention.py",
     "src/stmem/training/logging_options.py",
@@ -296,8 +298,9 @@ def snapshot():
                 "shared_visual_input": "XYZRGB with frozen OpenAI CLIP RN50 layer1 descriptors from front and wrist cameras",
                 "frozen_encoder_arms": ["random TREE", "random FLAT", "effect-selected TREE during training"],
                 "scratch_arm": "random TREE with a freshly initialized CLIP descriptor projection, point-cloud tokenizer, goal encoder and action policy",
+                "scratch_history_budgets": {"tree_scratch": 128, "tree_scratch_b512": 512},
                 "decoder_input": "current visual tokens, goal, source clocks and exact-cover history",
-                "rollout_reader": "random selection within the student's reader family",
+                "rollout_reader": "matched random packet, 5k and 10k learned packet routers, one frozen student and 200 validation episodes each",
             },
             "router_architecture_experiments": {
                 "launcher": "hpc/router_architectures.py",
@@ -1818,7 +1821,7 @@ def frozen_vision(file, facts):
             "Each student learns with a single history reader, TREE or FLAT.",
             "Random TREE splits and FLAT promotions preserve leaf coverage.",
             "A third TREE arm compares random frontiers at equal budget",
-            "using expert flow loss. Rollouts use random TREE splits.",
+            "using expert flow loss. Validation compares packet routers.",
             "Current visual tokens, goal and clocks accompany the history.",
         ], tone="visual", size=18,
     )
@@ -1829,9 +1832,9 @@ def frozen_vision(file, facts):
             "Each XYZRGB point carries the same frozen CLIP descriptor.",
             "A fresh projection maps its 256 channels to 128. The point",
             "tokenizer encodes each causal block using its current weights.",
-            "Random TREE splits partition the leaves. Gradients through each",
-            "region mean train the projection and tokenizer. The goal encoder",
-            "and action head also train from scratch.",
+            "Random TREE splits cover the leaves with up to 128 or 512 tokens.",
+            "Gradients through region means train the projection and tokenizer.",
+            "The goal encoder and action head also train from scratch.",
         ], tone="decoder", size=18,
     )
 

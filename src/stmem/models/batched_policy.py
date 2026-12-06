@@ -12,6 +12,7 @@ from dataclasses import dataclass, field, replace
 from contextlib import contextmanager
 from itertools import repeat
 import math
+from typing import TYPE_CHECKING
 
 import torch
 from torch.nn.utils.rnn import pad_sequence
@@ -19,6 +20,9 @@ from torch.utils.checkpoint import checkpoint
 
 from stmem.models.metadata_adapter import METADATA_DIM
 from stmem.models.spacetime_encoder import EncodedLeaves, cached_frame_centers
+
+if TYPE_CHECKING:
+    from stmem.models.random_tree_batch import TreeCut
 
 
 @dataclass
@@ -132,6 +136,7 @@ class PackedPolicyBatch:
     current_center_sampling_signature: str | None = None
     current_visual_features: list = field(default_factory=list)
     current_visual_feature_signature: str | None = None
+    tree_cut: TreeCut | None = None
 
     @property
     def history_lengths(self):

@@ -22,12 +22,16 @@ from stmem.config import digest, run_dir, validate_config  # noqa: E402
 from stmem.data.hierarchy_cache import default_hierarchy_root  # noqa: E402
 from stmem.vision.frozen import resolve_visual_features  # noqa: E402
 
-ARMS = ("tree_random", "flat_random", "tree_effect", "tree_scratch")
+DEFAULT_ARMS = ("tree_random", "flat_random", "tree_effect", "tree_scratch")
+ARMS = (*DEFAULT_ARMS, "tree_scratch_b512")
+SCRATCH_BUDGETS = {"tree_scratch": 128, "tree_scratch_b512": 512}
+# Source recorded by the original four 200k runs (53ba4a2).
+_RANDOM_ONLY_SOURCE = "f93005cbe9f020f0a853a96e4f628bd31c61335cd7d8e9524f61f12cdc897bd3"
 
 
 def student_config(base, arm, root, hierarchy, args):
     cfg = deepcopy(base)
-    scratch = arm == "tree_scratch"
+    scratch = arm in SCRATCH_BUDGETS
     family = "flat" if arm == "flat_random" else "tree"
     cfg.update(stage="compact", profile="b200_2gpu")
     cfg["paths"]["run_root"] = str(root)
@@ -35,7 +39,8 @@ def student_config(base, arm, root, hierarchy, args):
     model, training = cfg["model"], cfg["training"]
     if resolve_visual_features(cfg)["mode"] != "clip_rn50_layer1":
         raise ValueError("This campaign requires the full-history teacher's frozen CLIP RN50 layer1 recipe")
-    model.update(budget=128, budgets=[128])
+    budget = SCRATCH_BUDGETS.get(arm, 128)
+    model.update(budget=budget, budgets=[budget])
     teacher_batch = training["effective_batch"]
     effective = teacher_batch * (2 if scratch else 1)
     if effective % 2:
@@ -54,10 +59,10 @@ def student_config(base, arm, root, hierarchy, args):
         effective_batch=effective, microbatch=min(effective // 2, args.scratch_microbatch if scratch else 64),
         workers=4 if scratch else 16, prefetch_factor=1 if scratch else 2,
         checkpoint_every=10000, checkpoint_steps=list(range(10000, args.steps + 1, 10000)),
-        save_best_loss=True, log_every=1, attention_every=0,
+        save_best_loss=True, log_every=1, attention_every=10,
         periodic_rollouts={"enabled": True, "every_steps": args.eval_every,
                            "episodes": args.eval_episodes, "workers": args.eval_workers,
-                           "gpu_index": 0, "execute_actions": 8},
+                           "gpu_index": 0, "execute_actions": 8, "router_evaluation": True},
     )
     cfg["tracking"].update(enabled=True, mode="online", system_stats=True, name=root.name,
                            scenes={"enabled": False})
@@ -90,17 +95,28 @@ def launch(repo, site, args, arm, cfg, teacher, fingerprint):
         cfg_path = generated / "config.yaml"
         receipt = generated / "submitted.json"
         previous = read_json(receipt) if receipt.exists() else None
-        signature = digest([cfg, fingerprint, teacher.get("checkpoint_sha256")])
+        # Deserialization on resume validates the original training config hash.
+        # Keep that config byte-for-byte; apply the monitoring change at runtime.
+        if args.upgrade_monitoring and cfg_path.exists():
+            legacy = deepcopy(cfg)
+            legacy["training"]["attention_every"] = 0
+            legacy["training"]["periodic_rollouts"].pop("router_evaluation")
+            if yaml.safe_load(cfg_path.read_text()) == legacy:
+                cfg = legacy
+        teacher_sha = teacher.get("checkpoint_sha256")
+        signature = digest([cfg, fingerprint, teacher_sha])
         if cfg_path.exists() and yaml.safe_load(cfg_path.read_text()) != cfg:
             raise ValueError(f"{name} already contains a different experiment; choose a fresh --name")
-        if previous and previous["signature"] != signature:
-            raise ValueError(f"Source or teacher changed since submitting {name}; use a fresh --name")
         if (output / "complete.json").exists():
             print(f"{arm}: complete at {output}")
             return
-        if previous and args.submit and previous["job_id"] in active_user_job_ids():
+        if previous and (args.submit or args.upgrade_monitoring) and previous["job_id"] in active_user_job_ids():
             print(f"{arm}: already submitted as {previous['job_id']}")
             return
+        if previous and previous["signature"] != signature:
+            if not (args.upgrade_monitoring and previous["signature"] == digest([cfg, _RANDOM_ONLY_SOURCE, teacher_sha])):
+                raise ValueError(f"Source or teacher changed since submitting {name}; use the reviewed "
+                                 "--resume --upgrade-monitoring migration for the original specialist runs")
         if (previous or (output / "last.pt").exists()) and not args.resume:
             raise ValueError(f"{name} has a previous attempt; use --resume")
         if not cfg_path.exists():
@@ -108,7 +124,12 @@ def launch(repo, site, args, arm, cfg, teacher, fingerprint):
                 raise ValueError(f"Unowned nonempty training directory {output}")
             cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False))
         checkpoint = output / "last.pt"
+        if args.upgrade_monitoring and previous and not checkpoint.is_file():
+            raise ValueError(f"Cannot resume {name}: missing checkpoint {checkpoint}")
         resume = str(checkpoint) if args.resume and checkpoint.exists() else None
+        protocol_path = output / "router_rollouts/protocol.json"
+        if protocol_path.exists() and read_json(protocol_path)["router_fit"]["fit_states"] != args.router_fit_states:
+            raise ValueError(f"{name} already has a different router-fit state count; see {protocol_path}")
         logs = generated / "logs"
         logs.mkdir(exist_ok=True)
         plan = dict(name=name, repo=str(repo), python=site.get("STMEM_PYTHON") or str(repo / ".venv/bin/python"),
@@ -117,7 +138,8 @@ def launch(repo, site, args, arm, cfg, teacher, fingerprint):
                     output=str(output), logs=str(logs), script=str(generated / "train.sbatch"),
                     partition="aiq", gres="gpu:b200:2", gpus=2, cpus=64, mem="192G",
                     walltime=args.walltime, resume=resume, resume_sha256=sha256(checkpoint) if resume else None,
-                    attention_every=0)
+                    attention_every=10, rollout_routers=True, router_fit_states=args.router_fit_states,
+                    scratch_no_recompute=arm in SCRATCH_BUDGETS and args.scratch_no_recompute)
         plan["startup_plan"] = str(generated / "attempts" / (digest(plan)[:24] + ".json"))
         save_json(Path(plan["startup_plan"]), plan)
         save_json(generated / "plan.json", plan)
@@ -140,18 +162,27 @@ def main(argv=None):
     mode.add_argument("--dry-run", action="store_true", help="Render scripts without submitting (default)")
     mode.add_argument("--submit", action="store_true")
     parser.add_argument("--resume", action="store_true", help="Resume last.pt; skip complete or active arms")
+    parser.add_argument("--upgrade-monitoring", action="store_true",
+                        help="On resume from the original specialist release, enable attention and matched router panels")
     parser.add_argument("--site", type=Path, default=REPO / "hpc/site_b200_4gpu.env")
     parser.add_argument("--name", type=profile_name, default="reader_students_140k")
     parser.add_argument("--cache-name", type=profile_name, default="memory_fv140k_seed0")
-    parser.add_argument("--arms", nargs="+", choices=ARMS, default=ARMS)
+    parser.add_argument("--arms", nargs="+", choices=ARMS, default=DEFAULT_ARMS,
+                        help="Select training jobs. The 512-token scratch comparison is opt-in.")
     parser.add_argument("--steps", type=positive_integer, default=200_000)
     parser.add_argument("--candidates", type=int, choices=range(4, 9), default=4)
     parser.add_argument("--scratch-microbatch", type=positive_integer, default=4)
+    parser.add_argument("--scratch-no-recompute", action="store_true",
+                        help="Keep encoder activations on GPU for scratch training; runtime-only, uses more GPU memory")
     parser.add_argument("--eval-every", type=positive_integer, default=2000)
     parser.add_argument("--eval-episodes", type=positive_integer, default=200)
     parser.add_argument("--eval-workers", type=positive_integer, default=4)
+    parser.add_argument("--router-fit-states", type=positive_integer, default=256,
+                        help="Number of fitting demonstration decisions relabeled per student snapshot")
     parser.add_argument("--walltime", type=walltime, default="72:00:00")
     args = parser.parse_args(argv)
+    if args.upgrade_monitoring and not args.resume:
+        parser.error("--upgrade-monitoring requires --resume")
     try:
         site = read_site(args.site)
         repo = absolute_path(site.get("STMEM_REPO_ROOT", REPO), REPO)
@@ -160,7 +191,7 @@ def main(argv=None):
         # The frozen configuration comes directly from the accepted checkpoint.
         # For a scratch-only job, the same published recipe suffices on its own.
         cache_plan = repo / "hpc/generated" / args.cache_name / "plan.json"
-        if set(args.arms) != {"tree_scratch"}:
+        if any(arm not in SCRATCH_BUDGETS for arm in args.arms):
             base, teacher, manifest = inspect_cache(cache_plan)
             leaves = Path(base["paths"]["cache_root"]) / digest(manifest["identity"])[:24]
             hierarchy = default_hierarchy_root(leaves, manifest)
@@ -178,7 +209,7 @@ def main(argv=None):
         for arm in dict.fromkeys(args.arms):
             root = repo / "runs" / f"{args.name}_{arm}"
             cfg = student_config(base, arm, root, hierarchy, args)
-            launch(repo, site, args, arm, cfg, {} if arm == "tree_scratch" else teacher, fingerprint)
+            launch(repo, site, args, arm, cfg, {} if arm in SCRATCH_BUDGETS else teacher, fingerprint)
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"{exc}\n")
 

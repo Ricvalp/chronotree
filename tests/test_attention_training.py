@@ -69,6 +69,59 @@ def setup_probe(tmp_path, *, every=10, enabled=True, stage="teacher"):
     return cfg, data, policy, tracker, scenes, probe
 
 
+@pytest.mark.parametrize("initialization,family,candidates", [
+    ("teacher", "tree", 1), ("teacher", "flat", 1), ("teacher", "tree", 4), ("scratch", "tree", 1),
+])
+def test_specialist_probes_match_a_fixed_deployable_random_read(tmp_path, initialization, family, candidates):
+    from stmem.training.cached_loader import selected_context
+
+    cfg = tiny_config()
+    cfg["training"].update(student_initialization=initialization, context_mix={family: 1.0},
+                           intermediate_probability=0, tree_refinement_candidates=candidates)
+    cfg["model"].update(budget=8, budgets=[8], proprioception_mode="none", condition_on_previous_commands=False)
+    data = TrainingData(cfg)
+    policy = MemoryPolicy(cfg)
+    tracker = Tracker(tmp_path)
+    scenes = PolicyScenes(cfg, data, policy, tracker, stage="compact")
+    scenes.decisions = scenes._examples()[:1]
+    decision = scenes.decisions[0]
+    with torch.inference_mode():
+        evidence = policy.encode(decision)
+        records = selected_context(evidence, cfg, 0)
+        expected, expected_bias = policy.context(evidence, records)
+
+    class Frozen:
+        reads = 0
+
+        def evidence(self, inputs):
+            self.reads += 1
+            assert not inputs.target_valid.any() and not inputs.target_chunk.any()
+            return evidence
+
+    cache = None
+    if initialization == "teacher":
+        policy.freeze_encoders()
+        cache = Frozen()
+    probe = PolicyAttention(cfg, policy, tracker, scenes, stage="compact", every=10, cache=cache)
+    before = rng_state()
+    probe.log(10)
+    probe.log(20)
+    assert_rng_equal(before)
+    with torch.inference_mode():
+        actual, bias, groups = probe._specialist_context(0, decision)
+    valid = torch.isfinite(bias)
+    torch.testing.assert_close(actual[valid], expected, rtol=4e-5, atol=4e-6)
+    torch.testing.assert_close(bias[valid], expected_bias)
+    torch.testing.assert_close(groups[valid], context_groups(evidence, records, policy.device,
+                                                             current_state_enabled=False))
+    if cache:
+        assert cache.reads == 1
+    rows = [json.loads(line) for line in (tmp_path / "attention.jsonl").read_text().splitlines()]
+    assert rows[0]["examples"][0]["context_method"] == family.upper()
+    assert rows[0]["metrics"] == rows[1]["metrics"]
+    assert 0 < tracker.logs[0][1]["attention/mass_history"] < 1
+
+
 def rng_state():
     return random.getstate(), np.random.get_state(), torch.get_rng_state().clone()
 

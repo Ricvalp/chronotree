@@ -10,7 +10,7 @@ from stmem.data.dataset import EpisodeDataset, synthetic_episode
 from stmem.data.feature_cache import FeatureRow
 from stmem.models.batched_policy import encode_history_bank, pack_policy_batch, records_bank
 from stmem.models.policy import MemoryPolicy
-from stmem.models.random_tree_batch import random_tree_bank
+from stmem.models.random_tree_batch import prepare_tree_cut, random_tree_bank
 from stmem.training.cached_loader import selected_context
 from test_frozen_feature_cache import cache_input, prepare  # noqa: F401
 
@@ -78,6 +78,8 @@ def test_scratch_tree_trains_projection_on_sidecars_and_matches_live_inputs(cach
     decision = episode.decision(4, cfg["model"]["horizon"])
     packed = pack_policy_batch([decision], policy.encoder.block_size, model_config=cfg["model"])
     position = 43
+    packed.tree_cut = prepare_tree_cut(cfg, packed, [position])
+    assert packed.tree_cut is not None
     noisy, time = torch.randn(1, 4, 8), torch.tensor([0.3])
     prediction = policy(packed.metadata, noisy, time, packed_batch=packed, tree_positions=[position])
 
@@ -96,3 +98,58 @@ def test_scratch_tree_trains_projection_on_sidecars_and_matches_live_inputs(cach
     prediction.square().mean().backward()
     for parameter in policy.encoder.visual.feature_projection.parameters():
         assert parameter.grad is not None and parameter.grad.isfinite().all() and parameter.grad.abs().sum() > 0
+
+
+def test_worker_tree_cut_matches_encoded_geometry_when_padded_and_tied():
+    torch.manual_seed(7)
+    torch.set_num_threads(1)
+    cfg = load_config("configs/debug/teacher.yaml")
+    cfg["model"].update(width=16, heads=4, layers=1, block_size=3, current_tokens=5,
+                        visual_tokens=7, budget=10, budgets=[10], proprioception_mode="none",
+                        condition_on_previous_commands=False, encoder_options={"center_sampling": {}})
+    cfg["training"].update(context_mix={"tree": 1.0}, intermediate_probability=0,
+                           encoder_block_batch_size=2)
+    policy = MemoryPolicy(cfg)
+    decisions = [
+        synthetic_episode(10, 5, 6, seed=618).decision(8, 4),
+        synthetic_episode(10, 1, 3, seed=619).decision(3, 4),
+        synthetic_episode(3, 0, 0, seed=620).decision(0, 4),
+    ]
+    for frame in decisions[0].conditioning:
+        frame.points[:, :3] = 0
+    decisions[1].execution_prefix[0].valid.zero_()
+    positions = [50, 78, 100]
+    packed = pack_policy_batch(decisions, policy.encoder.block_size, model_config=cfg["model"])
+    bank = encode_history_bank(policy, decisions, packed.clocks, packed=packed.history)
+    reference = random_tree_bank(policy, bank, packed, positions)
+    packed.tree_cut = prepare_tree_cut(cfg, packed, positions)
+    assert len(packed.tree_cut.source_rows) == bank.valid.sum()
+    assert packed.tree_cut.source_rows.unique().numel() == len(packed.tree_cut.source_rows)
+    actual = random_tree_bank(policy, bank, packed, positions)
+    for field in ("content", "metadata", "valid", "log_count"):
+        torch.testing.assert_close(getattr(actual, field), getattr(reference, field), atol=0, rtol=0)
+    with pytest.raises(ValueError, match="does not match"):
+        random_tree_bank(policy, bank, packed, positions[::-1])
+
+
+def test_scratch_worker_cut_fills_512_tokens_and_covers_every_leaf():
+    torch.manual_seed(7)
+    torch.set_num_threads(1)
+    cfg = load_config("configs/debug/teacher.yaml")
+    cfg["model"].update(width=16, heads=4, layers=1, block_size=8, current_tokens=32,
+                        visual_tokens=256, budget=512, budgets=[512], proprioception_mode="none",
+                        condition_on_previous_commands=False, encoder_options={"center_sampling": {}})
+    cfg["training"].update(context_mix={"tree": 1.0}, intermediate_probability=0,
+                           encoder_block_batch_size=2)
+    policy = MemoryPolicy(cfg)
+    decisions = [synthetic_episode(18, 8, 40, seed=618).decision(17, 4)]
+    packed = pack_policy_batch(decisions, policy.encoder.block_size, model_config=cfg["model"])
+    packed.tree_cut = prepare_tree_cut(cfg, packed, [50])
+    with torch.no_grad():
+        bank = encode_history_bank(policy, decisions, packed.clocks, packed=packed.history)
+        selected = random_tree_bank(policy, bank, packed, [50])
+    leaf_rows = torch.where(bank.valid.flatten())[0]
+    assert leaf_rows.numel() > 512
+    assert selected.valid.sum().item() == 512
+    torch.testing.assert_close(packed.tree_cut.source_rows.sort().values, leaf_rows)
+    assert selected.log_count[selected.valid].exp().round().sum().item() == leaf_rows.numel()

@@ -201,12 +201,15 @@ class RunTracker:
                 )
                 self.run.define_metric("progress/step", hidden=self.job_type == "evaluation")
                 self.run.define_metric("*", step_metric="progress/step", step_sync=False)
+                panel = self.cfg.get("training", {}).get("periodic_rollouts", {})
+                if panel.get("enabled") and (self.job_type in ("teacher", "compact") or panel.get("router_evaluation")):
+                    self.run.define_metric("rollout/checkpoint_step", hidden=True)
+                    for key in ("macro_success", "success_rate", "timeouts", "episodes", "failed"):
+                        self.run.define_metric(f"rollout/{key}", step_metric="rollout/checkpoint_step", step_sync=False)
+                        for arm in ("random_packet", "router_5k", "router_10k"):
+                            self.run.define_metric(f"rollout/{arm}_{key}", step_metric="rollout/checkpoint_step",
+                                                   step_sync=False, hidden=key in ("timeouts", "episodes", "failed"))
                 if self.job_type in ("teacher", "compact"):
-                    if self.cfg.get("training", {}).get("periodic_rollouts", {}).get("enabled"):
-                        self.run.define_metric("rollout/checkpoint_step", hidden=True)
-                        for key in ("macro_success", "success_rate", "timeouts", "episodes", "failed"):
-                            self.run.define_metric(f"rollout/{key}", step_metric="rollout/checkpoint_step",
-                                                   step_sync=False)
                     # Keep the automatic dashboard compact. Full group baselines
                     # and metrics remain logged and available for custom panels.
                     from stmem.models.attention_diagnostics import GROUP_NAMES, GROUP_UNIONS

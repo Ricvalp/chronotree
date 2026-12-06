@@ -6,6 +6,7 @@ from dataclasses import replace
 import json
 from pathlib import Path
 import time
+from types import SimpleNamespace
 
 import torch
 
@@ -44,6 +45,15 @@ class PolicyAttention:
         self.cfg, self.policy, self.tracker, self.scenes = cfg, policy, tracker, scenes
         self.stage, self.every, self.cache, self.precision = stage, every, cache, precision
         self.enabled = tracker.enabled and every > 0 and stage in ("teacher", "compact")
+        self.method = "FULL" if stage == "teacher" else "UNIFORM"
+        training = cfg["training"]
+        self.specialist = (
+            stage == "compact" and training.get("student_initialization") in ("teacher", "scratch")
+            and training.get("context_mix") in ({"tree": 1.0}, {"flat": 1.0})
+        )
+        if self.specialist:
+            self.method = next(name.upper() for name, weight in cfg["training"]["context_mix"].items() if weight)
+        self.fixed_inputs = {}
         self.seconds, self.events = 0.0, 0
         if tracker.enabled:
             tracker.summary(
@@ -54,6 +64,11 @@ class PolicyAttention:
                         "every_optimizer_steps": every,
                         "examples": scenes.count,
                         "selection": "same_fixed_training_examples_as_pointcloud_diagnostics",
+                        "context_method": self.method,
+                        "specialist_frontier": (
+                            "one_target_free_random_frontier_per_fixed_scene"
+                            if self.specialist else None
+                        ),
                         "synthetic_diagnostic": scenes.data.synthetic,
                         "flow_evaluation": "last_euler_step",
                         "averaging": "per_head_query_then_layers_then_scenes",
@@ -68,6 +83,58 @@ class PolicyAttention:
                 }
             )
 
+    def _specialist_context(self, index, inputs):
+        """One fixed random read, including for the best-of-K training arm.
+
+        Learned tokenizer outputs are rebuilt on every observation. A frozen
+        teacher's selected inputs may be reused, but the student's adapter,
+        clock and decoder always run with their current weights.
+        """
+        from stmem.models.batched_policy import batch_context, pack_policy_batch, records_bank
+
+        policy = self.policy
+        if self.cache is None:
+            if index not in self.fixed_inputs:
+                self.fixed_inputs[index] = pack_policy_batch(
+                    [inputs], policy.encoder.block_size, model_config=self.cfg["model"]
+                )
+            packed = self.fixed_inputs[index]
+            context, bias, _ = batch_context(
+                policy, packed.metadata, packed_batch=packed, tree_positions=[index],
+            )
+            # Scratch TREE supports only visual historical records. Padded
+            # current centers are excluded by the actual decoder bias.
+            current_width = policy.encoder.current_tokens
+            history_width = context.shape[1] - current_width - 2 - int(policy.current_state_enabled)
+            history = ["history_visual"] * history_width
+        else:
+            from stmem.training.cached_loader import selected_context
+            from stmem.training.cached_policy import CachedPolicyForward
+
+            if index not in self.fixed_inputs:
+                evidence = self.cache.evidence(inputs)
+                records = selected_context(evidence, self.cfg, index)
+                clocks = torch.tensor([[evidence.clocks["conditioning"], evidence.clocks["execution"]]])
+                state = inputs.current
+                batch = SimpleNamespace(
+                    positions=(index,), current=records_bank(policy, [evidence.current_records], clocks),
+                    history=records_bank(policy, [records], clocks), text=evidence.text[None],
+                    current_state=torch.cat((state.proprio, state.previous_action,
+                                             state.proprio.new_tensor([state.action_available])))[None],
+                    clocks=clocks, history_leaf_counts=torch.tensor([len(evidence.archive.leaves)]),
+                )
+                history = ["history_visual" if r.modality == "visual" else "history_event" for r in records]
+                self.fixed_inputs[index] = (batch, history)
+            batch, history = self.fixed_inputs[index]
+            context, bias, _ = CachedPolicyForward(policy).context(batch)
+            current_width = batch.current.valid.shape[1]
+        names = ["current_visual"] * current_width
+        if policy.current_state_enabled:
+            names.append("current_state")
+        names.extend(["goal", "clock", *history])
+        groups = torch.tensor([GROUP_NAMES.index(name) for name in names], device=policy.device)
+        return context[0], bias[0], groups
+
     def log(self, step):
         if not self.enabled:
             return
@@ -75,7 +142,6 @@ class PolicyAttention:
         policy = self.policy
         modes = [(module, module.training) for module in policy.modules()]
         dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[self.precision]
-        method = "FULL" if self.stage == "teacher" else "UNIFORM"
         calls = 1 if self.cfg["model"].get("decoder") == "regression" else self.cfg["model"]["flow_steps"]
         examples = []
         with _preserve_rng():
@@ -90,18 +156,19 @@ class PolicyAttention:
                             target_chunk=torch.zeros_like(decision.target_chunk),
                             target_valid=torch.zeros_like(decision.target_valid),
                         )
-                        # Recompute learned content at current weights. Only raw
-                        # fixed inputs persist between probes, never stale tokens.
                         with torch.autocast(policy.device.type, enabled=False):
-                            evidence = self.cache.evidence(inputs) if self.cache else policy.encode(inputs)
-                        records = choose_records(evidence, method, self.cfg["model"]["budget"]).records
-                        groups = context_groups(
-                            evidence,
-                            records,
-                            policy.device,
-                            current_state_enabled=policy.current_state_enabled,
-                            clock_enabled=policy.clock_enabled,
-                        )
+                            if self.specialist:
+                                context, bias, groups = self._specialist_context(index, inputs)
+                                context_size = int(torch.isfinite(bias).sum())
+                            else:
+                                evidence = self.cache.evidence(inputs) if self.cache else policy.encode(inputs)
+                                records = choose_records(evidence, self.method, self.cfg["model"]["budget"]).records
+                                groups = context_groups(
+                                    evidence, records, policy.device,
+                                    current_state_enabled=policy.current_state_enabled,
+                                    clock_enabled=policy.clock_enabled,
+                                )
+                                context_size = len(groups)
                         noise_seed = self.cfg["seed"] * 1009 + index
                         noise = torch.randn(
                             (self.cfg["model"]["horizon"], 8),
@@ -113,7 +180,11 @@ class PolicyAttention:
                                 policy.decoder, groups, capture_on_call=calls
                             ) as capture,
                         ):
-                            prediction = policy.predict(evidence, records, noise=noise)
+                            if self.specialist:
+                                action = policy.decoder.integrate(context, bias, steps=calls, noise=noise)
+                                prediction = policy.normalizer.denormalize(action)
+                            else:
+                                prediction = policy.predict(evidence, records, noise=noise)
                         if not torch.isfinite(prediction).all():
                             raise FloatingPointError("Nonfinite fixed-scene attention probe prediction")
                         examples.append(
@@ -125,8 +196,8 @@ class PolicyAttention:
                                 "conditioning_frames": len(decision.conditioning),
                                 "execution_history_frames": len(decision.execution_prefix),
                                 "fixed_noise_seed": noise_seed,
-                                "context_method": method,
-                                "context_tokens": len(groups),
+                                "context_method": self.method,
+                                "context_tokens": context_size,
                                 "metrics": capture.metrics(),
                                 "layers": capture.layer_metrics(),
                             }

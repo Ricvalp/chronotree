@@ -92,27 +92,30 @@ def _random_cut(roots, budget, rng, anchors, times, slot_names):
     return list(active)
 
 
-def random_tree_bank(policy, history, packed, positions):
-    """Reduce an entire minibatch of exact-cover frontiers on the encoder device."""
-    if policy.encoder.history_events_enabled:
-        raise ValueError("Scratch TREE training requires the visual-only historical tokenizer")
+@dataclass(frozen=True)
+class TreeCut:
+    positions: tuple
+    frontiers: tuple
+    history_width: int
+    source_rows: torch.Tensor
+    counts: torch.Tensor
+    depths: torch.Tensor
+    scales: torch.Tensor
+
+
+def _plan_cut(cfg, packed, positions, geometry):
     if len(positions) != len(packed.metadata):
         raise ValueError("Scratch TREE needs one sampler position per decision")
-    if not history.valid.shape[1]:
-        return history
-    tokens = policy.encoder.visual_tokens
-    block_size = policy.encoder.block_size
+    tokens = cfg["model"]["visual_tokens"]
+    block_size = packed.block_size
     quotas = [tokens // block_size + int(i < tokens % block_size) for i in range(block_size)]
     slot_names = np.asarray(list(map(str, range(tokens))))
-    # One small device-to-CPU copy for geometry and occupancy. Never transfer
-    # latent features or create a Python tensor object per fine record.
-    geometry = torch.cat((history.metadata[..., :3], history.valid[..., None]), dim=-1).detach().cpu().numpy()
     frontiers = []
     sources, lengths, depths, scales = [], [], [], []
     for owner, (info, position) in enumerate(zip(packed.metadata, positions)):
         anchors = geometry[owner, :, :3].astype(np.float64)
         roots = _roots(info, geometry[owner, :, 3], tokens, block_size)
-        method, budget, rng = context_family(policy.config, position, len(roots))
+        method, budget, rng = context_family(cfg, position, len(roots))
         if method != "TREE":
             raise ValueError("Scratch TREE training requires tree-only context selection")
         # Use the encoder's FP32 center clocks, including their tie semantics.
@@ -121,16 +124,68 @@ def random_tree_bank(policy, history, packed, positions):
         nodes = _random_cut(roots, budget, rng, anchors, times, slot_names)
         frontiers.append(len(nodes))
         for node in nodes:
-            sources.append(node.leaves + owner * history.valid.shape[1])
+            sources.append(node.leaves + owner * geometry.shape[1])
             lengths.append(len(node.leaves))
             depths.append(node.depth)
             scales.append(node.scale)
-    if not sources:
+    rows = np.concatenate(sources) if sources else np.empty(0, dtype=np.int64)
+    return TreeCut(tuple(positions), tuple(frontiers), geometry.shape[1], torch.from_numpy(rows),
+                   torch.tensor(lengths, dtype=torch.long), torch.tensor(depths, dtype=torch.float32),
+                   torch.tensor(scales, dtype=torch.float32))
+
+
+def prepare_tree_cut(cfg, packed, positions):
+    """Build the exact cut from preselected observed center points in the CPU loader.
+
+    Every valid center has itself as a finite zero-distance neighbor, so its slot
+    is valid in forward_batched. Both paths use the same original FP32 XYZ and
+    source-local clock. The queue retains one index per real leaf plus three
+    scalars per selected node. No descriptor or trainable value enters the cut.
+    """
+    if cfg["model"].get("encoder_options", {}).get("center_sampling") is None:
+        return None  # The legacy FPS selector runs inside the encoder.
+    blocks = packed.history
+    tokens = cfg["model"]["visual_tokens"]
+    width = max(blocks.blocks_per_example) * tokens
+    geometry = np.zeros((len(packed.metadata), width, 4), dtype=np.float32)
+    point_count = blocks.points.shape[-2]
+    if len(blocks.owner) and point_count:
+        points, valid = blocks.points.numpy(), blocks.valid.numpy()
+        block_ids = np.arange(len(blocks.owner))[:, None]
+        owners, offsets = blocks.owner.numpy()[:, None], blocks.slot.numpy()[:, None] * tokens
+        times = blocks.times.numpy()
+        for frame in range(packed.block_size):
+            quota = tokens // packed.block_size + int(frame < tokens % packed.block_size)
+            supplied = blocks.center_indices[quota][:, frame].numpy()
+            indices = np.clip(supplied, 0, point_count - 1)
+            centers = points[block_ids, frame, indices]
+            occupied = ((supplied >= 0) & (supplied < point_count) & valid[block_ids, frame, indices]
+                        & np.isfinite(centers).all(axis=-1) & np.isfinite(times[:, frame, None]))
+            slots = offsets + np.arange(quota)
+            geometry[owners, slots, :3] = centers[..., :3]
+            geometry[owners, slots, 3] = occupied
+            offsets = offsets + quota
+    return _plan_cut(cfg, packed, positions, geometry)
+
+
+def random_tree_bank(policy, history, packed, positions):
+    """Reduce whole frontiers on-device with gradients to every encoded leaf."""
+    if policy.encoder.history_events_enabled:
+        raise ValueError("Scratch TREE training requires the visual-only historical tokenizer")
+    if not history.valid.shape[1]:
+        return history
+    cut = packed.tree_cut
+    if cut is None:
+        geometry = torch.cat((history.metadata[..., :3], history.valid[..., None]), dim=-1)
+        cut = _plan_cut(policy.config, packed, positions, geometry.detach().cpu().numpy())
+    if cut.positions != tuple(positions) or cut.history_width != history.valid.shape[1]:
+        raise ValueError("Prepared TREE cut does not match the sampled minibatch")
+    if not len(cut.source_rows):
         return TokenBank(history.content[:, :0], history.metadata[:, :0], history.valid[:, :0], history.log_count[:, :0])
 
     device = history.content.device
-    source_rows = torch.from_numpy(np.concatenate(sources)).to(device)
-    counts = torch.tensor(lengths, device=device)
+    source_rows = cut.source_rows.to(device)
+    counts = cut.counts.to(device)
     features = history.content.flatten(0, 1).index_select(0, source_rows).float()
     metadata = history.metadata.flatten(0, 1).index_select(0, source_rows).float()
 
@@ -144,12 +199,11 @@ def random_tree_bank(policy, history, packed, positions):
     upper = reduce(metadata[:, [6, 7, 8, 10, 11]], "max")
     flags = metadata.index_select(0, counts.cumsum(0) - counts)[:, 16:22]
     log_count = counts.float().log()
-    stats = torch.stack((log_count, torch.tensor(depths, device=device) / 16,
-                         torch.tensor(scales, device=device).float().log1p()), dim=1)
+    stats = torch.stack((log_count, cut.depths.to(device) / 16, cut.scales.to(device).log1p()), dim=1)
     meta = torch.cat((anchors, lower[:, :3], upper[:, :3], lower[:, 3:4], upper[:, 3:5],
                       lower[:, 4:5], stats, flags, (counts == 1)[:, None]), dim=1)
 
     def pad(values):
-        return pad_sequence(values.split(frontiers), batch_first=True)
+        return pad_sequence(values.split(cut.frontiers), batch_first=True)
 
     return TokenBank(pad(content), pad(meta), pad(torch.ones_like(counts, dtype=torch.bool)), pad(log_count))

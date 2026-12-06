@@ -324,6 +324,8 @@ def main():
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--checkpoint", required=True, type=Path)
     parser.add_argument("--router-checkpoint", type=Path)
+    parser.add_argument("--packet-selection", choices=("learned", "random"),
+                        help="Use the same utility packet controller for learned and random scoring")
     parser.add_argument("--selection-family", choices=("tree", "flat"),
                         help="Validation diagnostic with random compact-reader selection; no learned router")
     parser.add_argument("--output", required=True, type=Path)
@@ -341,6 +343,8 @@ def main():
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--stop-file", type=Path, default=os.environ.get("STMEM_STOP_FILE"))
     args = parser.parse_args()
+    if args.packet_selection and not args.router_checkpoint:
+        parser.error("--packet-selection requires a utility --router-checkpoint")
     if (not 1 <= args.episode_count <= 50 or args.video_cap < 0 or args.num_gpus < 1
             or args.workers_per_gpu < 1 or args.threads_per_worker < 1
             or not math.isfinite(args.poll_seconds) or args.poll_seconds <= 0):
@@ -367,12 +371,15 @@ def main():
                 from stmem.evaluation.utility_router import evaluation_settings
 
                 saved_settings = cfg["evaluation"].get("utility_routing", {})
-                settings = evaluation_settings(router_header, controller=saved_settings.get("controller"),
-                                               selection=saved_settings.get("selection"),
+                settings = evaluation_settings(router_header,
+                                               controller="packet" if args.packet_selection else saved_settings.get("controller"),
+                                               selection=args.packet_selection or saved_settings.get("selection"),
                                                budget=args.budget or cfg["model"]["budget"])
                 if saved_settings and saved_settings != settings:
                     raise ValueError("Evaluation utility protocol differs from the frozen router")
                 cfg["evaluation"]["utility_routing"] = settings
+            elif args.packet_selection:
+                raise ValueError("--packet-selection requires a utility router")
         validate_selection_protocol(
             args.method, args.selection_family, args.router_checkpoint,
             checkpoint_stage=checkpoint_stage, split=args.split,
