@@ -63,11 +63,14 @@ _SELF_PATH = "src/stmem/data/cache_source.py"
 # The December specialist update prepares scratch-reader cuts on the CPU and
 # adds target-free attention probes and periodic router validation. Those
 # consumers operate after the accepted teacher's leaf selection/encoding.
+# The teacher-initialized live readers add gradient-carrying FLAT reductions
+# over encoded leaves. The new text-only freeze applies to those students.
+# The full teacher's leaf encoder and its existing freeze behavior are unchanged.
 # Keep those files protected: this migration accepts only this exact source
 # tree, including config validation, checkpoint I/O and W&B reporting.
-_AUDITED_PROTECTED_SHA256 = "5ad9172f18fb638eac35df828c9dcfb9061ad80d54c0cb11830ad4a0613be2ad"
+_AUDITED_PROTECTED_SHA256 = "129122c7d9a0bfa49519f118217fbc66dbfeddb5bc2db67d9683ad01e88d38af"
 _AUDITED_LEGACY_SHA256 = "9cddd3ea461824003854f5b0c42595f5f1f975224d4f59ca0be72d0e1e83dc34"
-_AUDITED_IMPLEMENTATION_SHA256 = "5173adf7953e9d45e1378ff7332cc99c4a447e7d75299fe85258f5bb0ec4a026"
+_AUDITED_IMPLEMENTATION_SHA256 = "cf91af06735fb64c58361c7cc4a00773e4e1c8afff6ad32cb998364c6a6cf58f"
 
 
 def _implementation_fingerprint(root: Path) -> str:

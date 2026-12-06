@@ -151,24 +151,35 @@ def _tree_proposals(index, roots, leaf_count, budget, rng, count):
 
 
 def _flat_selection(index, leaves, budget, rng):
-    names = index["node_id"][leaves]
     groups = list(zip(index["source"][leaves], index["modality"][leaves]))
     group_names = sorted(set(groups))
     group_numbers = {name: number for number, name in enumerate(group_names)}
     codes = np.asarray([group_numbers[group] for group in groups], dtype=np.int64)
-    if budget < len(group_names):
+    selected = flat_promotion_mask(codes, len(group_names), budget, rng,
+                                   lambda i: str(index["node_id"][leaves[i]]))
+    return selected, codes, group_names
+
+
+def flat_promotion_mask(codes, group_count, budget, rng, leaf_id):
+    """Choose random unit leaves, reserving one token for each remaining group."""
+    if budget < group_count:
         raise ValueError("Flat budget cannot cover source/modality residuals")
-    if len(leaves) <= budget:
-        return np.ones(len(leaves), dtype=bool), codes, group_names
-    # Exactly one RNG draw per leaf in original archive.leaves order. Sorting
-    # ties by stable leaf ID matches select_flat's score ordering.
-    scores = [rng.random() for _ in leaves]
+    if len(codes) <= budget:
+        return np.ones(len(codes), dtype=bool)
+    # Exactly one draw per leaf in archive order. Include all boundary ties
+    # before sorting so an equal priority has the serial reader's ID tiebreak.
+    scores = np.fromiter((rng.random() for _ in range(len(codes))), dtype=np.float64, count=len(codes))
     # At most B explicit leaves can survive. After these top B proposals
     # every other feasible move is a free singleton, normalized below.
-    ranked = heapq.nsmallest(budget, range(len(leaves)), key=lambda i: (-scores[i], str(names[i])))
-    remaining = np.bincount(codes, minlength=len(group_names))
-    selected = np.zeros(len(leaves), dtype=bool)
-    tokens = len(group_names)
+    threshold = np.partition(scores, len(codes) - budget)[len(codes) - budget]
+    eligible = np.flatnonzero(scores >= threshold)
+    ordered = eligible[np.argsort(-scores[eligible])]
+    if np.any(scores[ordered[1:]] == scores[ordered[:-1]]):
+        ordered = sorted(eligible, key=lambda i: (-scores[i], leaf_id(i)))
+    ranked = ordered[:budget]
+    remaining = np.bincount(codes, minlength=group_count)
+    selected = np.zeros(len(codes), dtype=bool)
+    tokens = group_count
     for row in ranked:
         group = codes[row]
         cost = int(remaining[group] > 1)
@@ -176,11 +187,11 @@ def _flat_selection(index, leaves, budget, rng):
             selected[row] = True
             remaining[group] -= 1
             tokens += cost
-    for group in range(len(group_names)):
+    for group in range(group_count):
         members = (~selected) & (codes == group)
         if int(members.sum()) == 1:
             selected[members] = True
-    return selected, codes, group_names
+    return selected
 
 
 def _empty_columns(width):

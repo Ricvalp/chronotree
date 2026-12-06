@@ -47,8 +47,8 @@ def require_hash(path, expected, label):
         raise ValueError(f"{label} changed or has an invalid hash: {path}")
 
 
-def inspect_cache(cache_plan_path):
-    """Metadata/size validation; never rebuild or read every shard's data bytes."""
+def inspect_selected_teacher(cache_plan_path):
+    """Validate the selected teacher and its real-data configuration."""
     plan = read_json(cache_plan_path)
     if plan.get("kind") != "selected-teacher-encoder-cache":
         raise ValueError("Expected a plan made by hpc/cache_teacher.py")
@@ -71,6 +71,12 @@ def inspect_cache(cache_plan_path):
         raise ValueError("Teacher selection does not match the cached checkpoint")
     if selection.get("step") != plan.get("checkpoint_step"):
         raise ValueError("Teacher selection step does not match the cache plan")
+    return cfg, plan
+
+
+def inspect_cache(cache_plan_path):
+    """Metadata/size validation; never rebuild or read every shard's data bytes."""
+    cfg, plan = inspect_selected_teacher(cache_plan_path)
     complete_path = run_dir(cfg, "cache") / "complete.json"
     if complete_path != Path(plan["completion_record"]):
         raise ValueError("Cache completion record path differs from the configuration")
@@ -260,7 +266,7 @@ def ready_plan(plan_path):
 def render_script(plan, site, cfg, *, startup_module="hpc.train_compact"):
     code_root = plan.get("code_root", plan["repo"])
     directives = {
-        "job-name": "stmem_compact_" + plan["name"], "partition": plan["partition"],
+        "job-name": plan.get("job_name", "stmem_compact_" + plan["name"]), "partition": plan["partition"],
         "gres": plan.get("gres", f"gpu:{plan['gpus']}"), "nodes": "1", "ntasks": "1",
         "cpus-per-task": str(plan["cpus"]), "mem": plan["mem"], "time": plan["walltime"],
         "output": str(Path(plan["logs"]) / "%x_%j.out"),

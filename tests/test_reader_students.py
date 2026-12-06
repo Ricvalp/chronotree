@@ -57,7 +57,7 @@ def test_four_independent_allocations_and_scratch_only_retry(launcher, monkeypat
     reader_students.main([*args, "--arms", "tree_scratch", "--resume"])
 
 
-def test_scratch_b512_has_its_own_run_and_uses_512_for_router_fit_and_validation(launcher):
+def test_scratch_b512_has_its_own_run_and_uses_512_for_router_fit_and_validation(launcher):  # noqa: F811
     from stmem.training.periodic_rollouts import PeriodicRollouts
 
     launcher.teacher.unlink()
@@ -83,7 +83,55 @@ def test_scratch_b512_has_its_own_run_and_uses_512_for_router_fit_and_validation
         assert command[command.index("--budget") + 1] == "512"
 
 
-def test_upgrade_preserves_original_checkpoint_config_and_active_jobs(launcher, monkeypatch):
+def test_six_fresh_teacher_students_submit_independent_jobs(launcher, monkeypatch):  # noqa: F811
+    """Render a real recipe with synthetic dependency receipts and a fake sbatch."""
+    monkeypatch.setattr(reader_students, "inspect_hierarchy", lambda *_: None)
+    submitted = []
+    original = subprocess.check_output
+
+    def fake_sbatch(command, **kwargs):
+        if command[:2] != ["sbatch", "--parsable"]:
+            return original(command, **kwargs)
+        submitted.append(Path(command[-1]))
+        return str(100 + len(submitted))
+
+    monkeypatch.setattr(subprocess, "check_output", fake_sbatch)
+    h200_site = launcher.site.with_name("h200.env")
+    h200_site.write_text(launcher.site.read_text().replace("fixture-account", "h200-account"))
+    args = ["--site", str(launcher.site), "--h200-site", str(h200_site), "--cache-name", "memory_fv_seed0"]
+    reader_students.main([*args, "--a2a", "--submit"])
+    assert [p.parent.name for p in submitted] == [f"a2a_{i:02}" for i in range(1, 7)]
+    for i, script in enumerate(submitted, start=1):
+        plan = json.loads((script.parent / "plan.json").read_text())
+        reader_students.ready_plan(plan["startup_plan"])
+        cfg = yaml.safe_load(Path(plan["config"]).read_text())
+        training = cfg["training"]
+        name = f"a2a_{i:02}"
+        budget = 512 if i <= 4 else 128
+        gpu, partition, account = ("b200", "aiq", "fixture-account") if i <= 4 else ("h200", "gpuq", "h200-account")
+        rendered = script.read_text()
+        for directive in (f"job-name={name}", f"gres=gpu:{gpu}:2", f"partition={partition}",
+                          "time=36:00:00", f"account={account}"):
+            assert f"#SBATCH --{directive}\n" in rendered
+        assert "--nproc-per-node=2" in rendered and "--resume " not in rendered
+        assert plan["resume"] is None and plan["teacher"] == str(launcher.teacher)
+        assert cfg["tracking"]["name"] == name and Path(cfg["paths"]["run_root"]).name == name
+        assert cfg["profile"] == f"{gpu}_2gpu"
+        assert cfg["model"]["budgets"] == [budget] and cfg["model"]["budget"] == budget
+        assert training["context_mix"] == {"tree" if i % 2 else "flat": 1.0}
+        assert training["tree_refinement_candidates"] == 1 and training["intermediate_probability"] == 0
+        assert training["student_initialization"] == ("teacher" if i <= 2 else "teacher_trainable_tokenizer")
+        assert ("hierarchy_cache_root" in training) == (i <= 2)
+        assert training["effective_batch"] == launcher.cfg["training"]["effective_batch"]
+        assert training["schedule_steps"] == training["steps"] == 200000
+        assert training["save_best_loss"] and training["checkpoint_every"] == 10000
+        assert training["attention_every"] == 10 and training["log_every"] == 1
+        panel = training["periodic_rollouts"]
+        assert panel["router_evaluation"] and panel["episodes"] == 200 and panel["every_steps"] == 2000
+        subprocess.run(["bash", "-n", script], check=True)
+
+
+def test_upgrade_preserves_original_checkpoint_config_and_active_jobs(launcher, monkeypatch):  # noqa: F811
     args = ["--site", str(launcher.site), "--cache-name", "memory_fv_seed0", "--name", "migration",
             "--arms", "tree_scratch"]
     reader_students.main(args)

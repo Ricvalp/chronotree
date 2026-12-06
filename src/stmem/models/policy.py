@@ -82,21 +82,26 @@ class MemoryPolicy(nn.Module):
         self.normalizer = ActionNormalizer()
         self.resampler = None
         self.encoders_frozen = False
+        self.text_encoder_frozen = False
 
     @property
     def device(self):
         return next(self.parameters()).device
 
+    def freeze_text_encoder(self):
+        self.text_encoder_frozen = True
+        self.text_encoder.eval().requires_grad_(False)
+
     def freeze_encoders(self):
         self.encoders_frozen = True
-        for module in (self.encoder, self.text_encoder):
-            module.eval()
-            module.requires_grad_(False)
+        self.encoder.eval().requires_grad_(False)
+        self.freeze_text_encoder()
 
     def train(self, mode=True):
         super().train(mode)
         if self.encoders_frozen:
             self.encoder.eval()
+        if self.text_encoder_frozen:
             self.text_encoder.eval()
         return self
 

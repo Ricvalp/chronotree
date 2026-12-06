@@ -13,7 +13,7 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
-from stmem.config import dependency, digest
+from stmem.config import dependency, digest, uses_live_student_tokenizer
 from stmem.data.cache import FrozenCache, episode_key
 from stmem.data.hierarchy_cache import PAYLOAD_FIELDS, validate_hierarchy_cache
 from stmem.evaluation.utility_router import LiveIndexedArchive, record_columns
@@ -349,8 +349,13 @@ def run(config, checkpoint, output, *, device="cuda"):
     checksum = file_sha256(checkpoint)
     policy, state = load_policy(checkpoint, device)
     validate_policy_config(state["config"], cfg)
-    if state["stage"] != "compact" or fit_protocol(state["config"])["reader"] != p["reader"]:
+    snapshot_cfg = state["config"]
+    if state["stage"] != "compact" or fit_protocol(snapshot_cfg)["reader"] != p["reader"]:
         raise ValueError("Periodic fit requires a matched specialist student")
+    if cfg["training"].get("student_initialization", "teacher") != snapshot_cfg["training"].get(
+        "student_initialization", "teacher"
+    ):
+        raise ValueError("Periodic panel tokenizer initialization differs from the student checkpoint")
     provenance = state["provenance"]
     identity = {
         "schema": CHECKPOINT_SCHEMA,
@@ -384,7 +389,7 @@ def run(config, checkpoint, output, *, device="cuda"):
         raise ValueError("Router supervision dataset differs from the frozen student training data")
     with ExitStack() as stack:
         reader = None
-        if cfg["training"].get("student_initialization") != "scratch":
+        if not uses_live_student_tokenizer(snapshot_cfg):
             cache = FrozenCache(cfg, dependency(cfg, "teacher"), data)
             hroot = cfg["training"]["hierarchy_cache_root"]
             hierarchy = validate_hierarchy_cache(cache.root, hroot)

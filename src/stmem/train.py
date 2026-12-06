@@ -11,7 +11,9 @@ import random
 import time
 import torch
 from torch.nn.parallel import DistributedDataParallel as DDP
-from stmem.config import load_config, validate_config, run_dir, dependency, digest, source_revision
+from stmem.config import (
+    dependency, digest, load_config, run_dir, source_revision, uses_live_student_tokenizer, validate_config,
+)
 from stmem.models.policy import MemoryPolicy, choose_records
 from stmem.models.action_flow import flow_sample, masked_mse
 from stmem.training.data import TrainingData, rank_positions
@@ -306,21 +308,29 @@ def _train_policy(
         )
     dependencies = {}
     cache = None
-    scratch_tree = cfg["training"].get("student_initialization") == "scratch"
-    cached_compact = stage == "compact" and not scratch_tree
+    initialization = cfg["training"].get("student_initialization")
+    live_student = uses_live_student_tokenizer(cfg)
+    cached_compact = stage == "compact" and not live_student
     packed_hierarchy = cached_compact and bool(cfg["training"].get("hierarchy_cache_root"))
     normalizer_seconds = None
-    if stage != "teacher" and not scratch_tree:
+    if stage != "teacher" and initialization != "scratch":
         startup_progress("dependencies_loading")
         teacher = dependency(cfg, "teacher")
         validate_selection(teacher, debug=cfg.get("debug", False) and data.synthetic)
         initial = load_checkpoint(teacher)
+        if initialization == "teacher_trainable_tokenizer" and initial.get("stage") != "teacher":
+            raise ValueError("Trainable-tokenizer transfer requires a selected teacher checkpoint")
         validate_policy_config(initial["config"], cfg)
         policy.load_state_dict(initial["model"])
-        policy.freeze_encoders()
         dependencies["teacher"] = file_sha256(teacher)
-        cache = FrozenCache(cfg, teacher, data)
-        dependencies["cache"] = digest(cache.manifest)
+        if live_student:
+            policy.freeze_text_encoder()
+        else:
+            policy.freeze_encoders()
+            cache = FrozenCache(cfg, teacher, data)
+            dependencies["cache"] = digest(cache.manifest)
+            feature_io_enabled = False
+            feature_io_settings.update(active=False, pinned_host_buffers=False, asynchronous_transfer=False)
         if packed_hierarchy:
             from stmem.data.hierarchy_cache import validate_hierarchy_cache
 
@@ -355,9 +365,6 @@ def _train_policy(
                 policy.freeze_encoders()
                 dependencies["study_initialization"] = study["initialization_sha256"]
         del initial  # The accepted teacher's optimizer tensors are never used by the student.
-        # Frozen training uses final encoder outputs, not CLIP descriptor I/O.
-        feature_io_enabled = False
-        feature_io_settings.update(active=False, pinned_host_buffers=False, asynchronous_transfer=False)
     else:
         startup_progress("normalizer_started")
         normalizer_started = time.perf_counter()
@@ -753,7 +760,7 @@ def _train_policy(
                             return_stats=True,
                             progress=progress,
                             packed_batch=packed,
-                            **({"tree_positions": batch_positions} if scratch_tree else {}),
+                            **({"tree_positions": batch_positions} if live_student else {}),
                         )
                     loss = masked_mse(prediction, target, valid)
                     if study:

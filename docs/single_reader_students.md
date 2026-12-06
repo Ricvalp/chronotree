@@ -38,17 +38,37 @@ cd /hpc/home/phi/rvalperga/chronotree
 
 This creates `runs/reader_students_140k_clip_200k_tree_scratch_b512/seed0/compact/` with its own W&B run. The command matches the 128-token scratch resume recipe with encoder recomputation disabled. Omit `--scratch-no-recompute` to match a 128-token comparison running with activation checkpointing. Use the same command with `--resume` after a walltime stop.
 
+## Six teacher-initialized runs
+
+The following command submits six independent allocations. Each starts at optimizer step zero with the accepted 140k teacher's weights, a fresh optimizer and schedule, and effective batch 128. Slurm, W&B and the run directories use the names below.
+
+```bash
+cd /hpc/home/phi/rvalperga/chronotree
+.venv/bin/python hpc/reader_students.py --a2a --submit
+```
+
+| Name | Random history reader | Tokenizer during training | History budget | Allocation |
+|---|---|---|---:|---|
+| `a2a_01` | TREE | Frozen | 512 | 2 B200s on `aiq` |
+| `a2a_02` | FLAT | Frozen | 512 | 2 B200s on `aiq` |
+| `a2a_03` | TREE | Trainable | 512 | 2 B200s on `aiq` |
+| `a2a_04` | FLAT | Trainable | 512 | 2 B200s on `aiq` |
+| `a2a_05` | TREE | Trainable | 128 | 2 H200s on `gpuq` |
+| `a2a_06` | FLAT | Trainable | 128 | 2 H200s on `gpuq` |
+
+Each allocation requests 36 hours, with a training target of 200k updates. The pretrained CLIP feature extractor and teacher text encoder stay frozen in every run. When the point-cloud tokenizer is trainable, the optimizer updates its CLIP feature projection and point-cloud encoder alongside the policy. Those students encode the observed points with their current weights at training and validation time. The frozen arms reuse the accepted teacher's encoded cache. The live arms use a per-GPU microbatch of 4 and the frozen arms use 64. Use `--dry-run` in place of `--submit` to render the plans or `--arms a2a_03 a2a_04` in place of `--a2a` to select a subset.
+
 ## Training diagnostics and paired router validation
 
 Every ten optimizer updates the target-free attention probe uses fixed demonstration decisions and a fixed random frontier in the student's own reader family. In W&B, `attention/mass_history` is the fraction of decoder cross-attention on history. `attention/entropy_history_visual` measures how that mass is spread across historical visual tokens. `attention/entropy_all` covers the entire decoder context. The best-of-four arm uses a deployable random TREE frontier for this diagnostic. The probe and the training candidate comparison answer different questions.
 
 Every 2,000 optimizer updates, rank zero can snapshot one student and launch the following sequence on its first GPU. Both training ranks continue. A busy sequence causes the new boundary to be skipped, with no backlog. The default cycle runs 600 validation episodes in total.
 
-1. With the snapshot frozen, sample 256 deterministic training decision positions, collect up to two partial histories per decision and compare up to eight equal-cost candidate packets. A label measures the reduction in the student's masked expert flow-matching error after the packet, averaged over four shared noise and time draws. The scratch arm computes these representations using the snapshot's own tokenizer. The other arms reuse the accepted teacher's frozen encodings. Each snapshot gets new labels and a freshly initialized regression router fitted for 10,000 updates. The number of valid candidates depends on the available history.
+1. With the snapshot frozen, sample 256 deterministic training decision positions, collect up to two partial histories per decision and compare up to eight equal-cost candidate packets. A label measures the reduction in the student's masked expert flow-matching error after the packet, averaged over four shared noise and time draws. Students with a trainable tokenizer compute these representations with the snapshot's own encoder. Students with a frozen tokenizer reuse the accepted teacher's encodings. Each snapshot gets new labels and a freshly initialized regression router fitted for 10,000 updates. The number of valid candidates depends on the available history.
 2. Run the random-packet control, then the 5,000-update router, then the 10,000-update router. All three use the same student, its configured history cap (128 or 512), proposal and execution rules, simulation seed and official validation roster. The default 200 episodes allocate 13 to each of the first eight configured tasks and 12 to each of the others. Each replan executes eight of the sixteen predicted targets. No videos are saved. The earlier random-frontier validation used a different proposal rule.
 3. In the training run's W&B dashboard, compare `rollout/random_packet_success_rate`, `rollout/router_5k_success_rate` and `rollout/router_10k_success_rate` against `rollout/checkpoint_step`. Values are fractions of episodes. The corresponding `*_macro_success` curves give tasks equal weight. Best-checkpoint selection uses macro success on a complete, error-free arm. A failed arm has its own receipt. A matched comparison requires all three results.
 
-Each arm writes under `runs/<campaign>_<arm>/seed0/compact/`.
+Each original arm writes under `runs/<campaign>_<arm>/seed0/compact/`. The six new runs use `runs/a2a_01/seed0/compact/` through `runs/a2a_06/seed0/compact/`.
 
 | File | Meaning |
 |---|---|
@@ -102,6 +122,8 @@ W&B samples from optimizer steps 401–6,499 gave the following medians. Each co
 Per GPU this corresponds to approximately 9.2 versus 12.0 examples/s. The history budget applies after tokenization. On the original scratch run, four times the examples per GPU, checkpoint recomputation and the synchronous frontier construction all preceded the action update. Descriptor wait accounts for part of the difference. Timings do not isolate every kernel or competition from concurrent validation. [Scratch student](https://wandb.ai/ricvalp/chronotree/runs/bb0b10963f48b72c), [reference teacher](https://wandb.ai/ricvalp/chronotree/runs/9cb42f0d49592774).
 
 ## Implementation checks
+
+The six-run launcher test checks each Slurm script, including its GPU model, walltime, two distributed ranks, reader, budget and step-zero initialization. Synthetic training checks compare both trainable readers against the teacher before the first update, then verify that the visual projection and decoder change while text weights and action normalization stay fixed. A separate two-rank Gloo check exercises the FLAT training entry point. Rollout tests exercise the serial validation sequence, busy-cycle skipping and best-pair retention. Cluster throughput and walltime to 200k updates remain unmeasured for these six runs.
 
 The frozen arms read selected records from the existing hierarchy. FLAT limits candidate ranking to the top feasible budget, and repeated accesses reuse the episode index. Best-of-four reads the union of candidate nodes once. The scratch arm reads complete prepared sensor arrays in bulk and uses differentiable reductions for the chosen regions. Snapshot promotion uses hard links on supporting filesystems to avoid serializing identical weights multiple times.
 

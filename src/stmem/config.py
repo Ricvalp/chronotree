@@ -77,6 +77,11 @@ def dependency(cfg: dict, name: str) -> Path:
     return run_dir(cfg, name) / "selected.pt"
 
 
+def uses_live_student_tokenizer(cfg: dict) -> bool:
+    """Whether a compact student encodes its own current and historical point clouds."""
+    return cfg["training"].get("student_initialization") in ("scratch", "teacher_trainable_tokenizer")
+
+
 def require_sampling_contract(cfg: dict) -> None:
     """Old resolved snapshots must not acquire different preprocessing defaults.
 
@@ -147,15 +152,15 @@ def validate_config(cfg: dict) -> None:
     resolve_visual_features(cfg)
     initialization = t.get("student_initialization")
     if initialization is not None:
-        if cfg.get("stage") != "compact" or initialization not in ("teacher", "scratch"):
-            raise ValueError("student_initialization requires a compact student initialized from teacher or scratch")
-        if initialization == "scratch" and (
-            t.get("context_mix") != {"tree": 1.0} or t.get("hierarchy_cache_root")
-            or t.get("utility_study") or t.get("tree_refinement_candidates", 1) != 1
-            or m.get("proprioception_mode") != "none"
-            or m.get("condition_on_previous_commands", True)
-        ):
-            raise ValueError("Scratch compact students require fresh tokenization, no proprioception and random TREE only")
+        if cfg.get("stage") != "compact" or initialization not in ("teacher", "scratch", "teacher_trainable_tokenizer"):
+            raise ValueError("Unknown compact student initialization mode or incompatible training stage")
+        if uses_live_student_tokenizer(cfg):
+            valid_mix = ({"tree": 1.0},) if initialization == "scratch" else ({"tree": 1.0}, {"flat": 1.0})
+            if (t.get("context_mix") not in valid_mix or t.get("hierarchy_cache_root")
+                    or t.get("utility_study") or t.get("tree_refinement_candidates", 1) != 1
+                    or m.get("proprioception_mode") != "none" or m.get("condition_on_previous_commands", True)):
+                raise ValueError("Trainable visual tokenizers require live observations, no proprioception and "
+                                 "a single random reader (TREE only for scratch)")
     panel = t.get("periodic_rollouts", {})
     if panel.get("enabled"):
         if (cfg.get("stage") != "compact" or t.get("context_mix") not in ({"tree": 1.0}, {"flat": 1.0})

@@ -16,7 +16,18 @@ from stmem.models.batched_policy import records_bank
 from stmem.training.cached_loader import (
     CachedPolicyBatchLoader, CachedPolicyDataset, LightweightDecisions, selected_context,
 )
-from stmem.training.packed_context import PackedContextReader, SCALAR_FIELDS, STRING_FIELDS, TENSOR_FIELDS
+from stmem.training.packed_context import (
+    PackedContextReader, SCALAR_FIELDS, STRING_FIELDS, TENSOR_FIELDS, flat_promotion_mask,
+)
+
+
+def test_random_flat_tied_priority_uses_leaf_id_and_promotes_free_singleton():
+    # All six sampled scores tie, including across the shortlist boundary.
+    # The first promotion in group 1 leaves a singleton that costs no token.
+    names = ["q", "r", "p", "s", "a", "z"]
+    codes = np.array([0, 0, 0, 0, 1, 1])
+    mask = flat_promotion_mask(codes, 2, 4, SimpleNamespace(random=lambda: 0.5), names.__getitem__)
+    assert [names[i] for i in np.flatnonzero(mask)] == ["p", "a", "z"]
 
 
 @pytest.fixture

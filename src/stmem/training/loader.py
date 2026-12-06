@@ -18,6 +18,7 @@ import time
 import torch
 from torch.utils.data import DataLoader, Dataset
 
+from stmem.config import uses_live_student_tokenizer
 from stmem.models.batched_policy import PackedPolicyBatch, pack_policy_batch
 from stmem.training.data import rank_positions
 
@@ -64,7 +65,7 @@ class _PolicyDataset(Dataset):
         decisions = self.data.sample_positions(positions)
         loaded = time.perf_counter()
         packed = pack_policy_batch(decisions, self.block_size, model_config=self.data.cfg["model"])
-        if self.data.cfg["training"].get("student_initialization") == "scratch":
+        if uses_live_student_tokenizer(self.data.cfg):
             from stmem.models.random_tree_batch import prepare_tree_cut
 
             packed.tree_cut = prepare_tree_cut(self.data.cfg, packed, positions)

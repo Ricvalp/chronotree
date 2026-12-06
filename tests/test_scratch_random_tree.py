@@ -1,4 +1,4 @@
-"""Synthetic diagnostics of the trainable tokenizer and the rollout TREE reader."""
+"""Synthetic diagnostics of the trainable tokenizer and rollout TREE/FLAT readers."""
 
 from copy import deepcopy
 
@@ -16,7 +16,8 @@ from test_frozen_feature_cache import cache_input, prepare  # noqa: F401
 
 
 @pytest.mark.parametrize("budget", [3, 10, 128])
-def test_scratch_tree_matches_serial_rollout_including_tokenizer_gradients(budget):
+@pytest.mark.parametrize("family", ["tree", "flat"])
+def test_live_random_reader_matches_serial_rollout_including_tokenizer_gradients(budget, family):
     torch.set_num_threads(1)
     torch.manual_seed(7)
     cfg = load_config("configs/debug/teacher.yaml")
@@ -24,7 +25,7 @@ def test_scratch_tree_matches_serial_rollout_including_tokenizer_gradients(budge
                         block_size=3, current_tokens=5, visual_tokens=7, horizon=4, points=7,
                         checkpoint_blocks=True, proprioception_mode="none", condition_on_previous_commands=False,
                         budgets=[budget], budget=budget, encoder_options={"neighbor_cap": 4, "center_chunk": 3})
-    cfg["training"].update(context_mix={"tree": 1.0}, intermediate_probability=0, encoder_block_batch_size=2)
+    cfg["training"].update(context_mix={family: 1.0}, intermediate_probability=0, encoder_block_batch_size=2)
     raw = MemoryPolicy(cfg)
     reference = deepcopy(raw)
     decisions = [
@@ -62,7 +63,8 @@ def test_scratch_tree_matches_serial_rollout_including_tokenizer_gradients(budge
             torch.testing.assert_close(p.grad, ref.grad, atol=5e-6, rtol=3e-4, msg=name)
 
 
-def test_scratch_tree_trains_projection_on_sidecars_and_matches_live_inputs(cache_input):  # noqa: F811
+@pytest.mark.parametrize("family", ["tree", "flat"])
+def test_live_random_reader_trains_projection_on_sidecars_and_matches_live_inputs(cache_input, family):  # noqa: F811
     """Synthetic RGB-pixel descriptors stand in for the frozen CLIP outputs."""
     torch.manual_seed(27)
     torch.set_num_threads(1)
@@ -71,7 +73,7 @@ def test_scratch_tree_trains_projection_on_sidecars_and_matches_live_inputs(cach
     cfg["model"].update(width=16, heads=4, layers=1, text_layers=1, max_text_bytes=24,
                         horizon=4, checkpoint_blocks=True, proprioception_mode="none",
                         condition_on_previous_commands=False, budgets=[3], budget=3)
-    cfg["training"].update(context_mix={"tree": 1.0}, intermediate_probability=0,
+    cfg["training"].update(context_mix={family: 1.0}, intermediate_probability=0,
                            encoder_block_batch_size=1)
     policy = MemoryPolicy(cfg)
     episode = EpisodeDataset(prepared, visual_features_config=cfg).load_episode(0)
@@ -100,14 +102,15 @@ def test_scratch_tree_trains_projection_on_sidecars_and_matches_live_inputs(cach
         assert parameter.grad is not None and parameter.grad.isfinite().all() and parameter.grad.abs().sum() > 0
 
 
-def test_worker_tree_cut_matches_encoded_geometry_when_padded_and_tied():
+@pytest.mark.parametrize("family", ["tree", "flat"])
+def test_worker_random_cut_matches_encoded_geometry_when_padded_and_tied(family):
     torch.manual_seed(7)
     torch.set_num_threads(1)
     cfg = load_config("configs/debug/teacher.yaml")
     cfg["model"].update(width=16, heads=4, layers=1, block_size=3, current_tokens=5,
                         visual_tokens=7, budget=10, budgets=[10], proprioception_mode="none",
                         condition_on_previous_commands=False, encoder_options={"center_sampling": {}})
-    cfg["training"].update(context_mix={"tree": 1.0}, intermediate_probability=0,
+    cfg["training"].update(context_mix={family: 1.0}, intermediate_probability=0,
                            encoder_block_batch_size=2)
     policy = MemoryPolicy(cfg)
     decisions = [
@@ -132,14 +135,15 @@ def test_worker_tree_cut_matches_encoded_geometry_when_padded_and_tied():
         random_tree_bank(policy, bank, packed, positions[::-1])
 
 
-def test_scratch_worker_cut_fills_512_tokens_and_covers_every_leaf():
+@pytest.mark.parametrize("family", ["tree", "flat"])
+def test_live_random_cut_fills_512_tokens_and_covers_every_leaf(family):
     torch.manual_seed(7)
     torch.set_num_threads(1)
     cfg = load_config("configs/debug/teacher.yaml")
     cfg["model"].update(width=16, heads=4, layers=1, block_size=8, current_tokens=32,
                         visual_tokens=256, budget=512, budgets=[512], proprioception_mode="none",
                         condition_on_previous_commands=False, encoder_options={"center_sampling": {}})
-    cfg["training"].update(context_mix={"tree": 1.0}, intermediate_probability=0,
+    cfg["training"].update(context_mix={family: 1.0}, intermediate_probability=0,
                            encoder_block_batch_size=2)
     policy = MemoryPolicy(cfg)
     decisions = [synthetic_episode(18, 8, 40, seed=618).decision(17, 4)]

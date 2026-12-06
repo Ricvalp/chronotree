@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import torch
 
+from stmem.config import uses_live_student_tokenizer
 from stmem.models.attention_diagnostics import CrossAttentionDiagnostics, GROUP_NAMES
 from stmem.models.policy import choose_records
 from stmem.tracking import _preserve_rng
@@ -48,9 +49,11 @@ class PolicyAttention:
         self.method = "FULL" if stage == "teacher" else "UNIFORM"
         training = cfg["training"]
         self.specialist = (
-            stage == "compact" and training.get("student_initialization") in ("teacher", "scratch")
+            stage == "compact" and (training.get("student_initialization") == "teacher" or uses_live_student_tokenizer(cfg))
             and training.get("context_mix") in ({"tree": 1.0}, {"flat": 1.0})
         )
+        if self.specialist and uses_live_student_tokenizer(cfg) and cache is not None:
+            raise ValueError("A live-tokenizer attention probe requires the current student's encoder")
         if self.specialist:
             self.method = next(name.upper() for name, weight in cfg["training"]["context_mix"].items() if weight)
         self.fixed_inputs = {}
@@ -95,15 +98,21 @@ class PolicyAttention:
         policy = self.policy
         if self.cache is None:
             if index not in self.fixed_inputs:
-                self.fixed_inputs[index] = pack_policy_batch(
+                from stmem.models.random_tree_batch import prepare_tree_cut
+
+                packed = pack_policy_batch(
                     [inputs], policy.encoder.block_size, model_config=self.cfg["model"]
                 )
+                # The cut depends only on the observed geometry and this fixed seed.
+                # Reuse it across probes while re-encoding content at every step.
+                packed.tree_cut = prepare_tree_cut(self.cfg, packed, [index])
+                self.fixed_inputs[index] = packed
             packed = self.fixed_inputs[index]
             context, bias, _ = batch_context(
                 policy, packed.metadata, packed_batch=packed, tree_positions=[index],
             )
-            # Scratch TREE supports only visual historical records. Padded
-            # current centers are excluded by the actual decoder bias.
+            # The live TREE and FLAT compact readers both have visual-only history.
+            # Padded current centers are excluded by the decoder bias.
             current_width = policy.encoder.current_tokens
             history_width = context.shape[1] - current_width - 2 - int(policy.current_state_enabled)
             history = ["history_visual"] * history_width

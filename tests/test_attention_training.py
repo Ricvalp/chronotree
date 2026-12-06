@@ -71,6 +71,7 @@ def setup_probe(tmp_path, *, every=10, enabled=True, stage="teacher"):
 
 @pytest.mark.parametrize("initialization,family,candidates", [
     ("teacher", "tree", 1), ("teacher", "flat", 1), ("teacher", "tree", 4), ("scratch", "tree", 1),
+    ("teacher_trainable_tokenizer", "tree", 1), ("teacher_trainable_tokenizer", "flat", 1),
 ])
 def test_specialist_probes_match_a_fixed_deployable_random_read(tmp_path, initialization, family, candidates):
     from stmem.training.cached_loader import selected_context
@@ -120,6 +121,11 @@ def test_specialist_probes_match_a_fixed_deployable_random_read(tmp_path, initia
     assert rows[0]["examples"][0]["context_method"] == family.upper()
     assert rows[0]["metrics"] == rows[1]["metrics"]
     assert 0 < tracker.logs[0][1]["attention/mass_history"] < 1
+    if initialization == "teacher_trainable_tokenizer":
+        with torch.no_grad():
+            next(policy.encoder.visual.parameters()).add_(0.1)
+            changed, _, _ = probe._specialist_context(0, decision)
+        assert not torch.equal(actual, changed)
 
 
 def rng_state():

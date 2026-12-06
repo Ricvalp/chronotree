@@ -1,4 +1,4 @@
-"""Differentiable random TREE reads from freshly encoded visual evidence.
+"""Differentiable random TREE and FLAT reads from freshly encoded visual evidence.
 
 Selection uses detached observed geometry and frame identities. Only the chosen
 frontier is materialized: every valid leaf contributes to one FP32 reduction
@@ -15,8 +15,9 @@ import numpy as np
 import torch
 from torch.nn.utils.rnn import pad_sequence
 
+from stmem.memory.hierarchy import stable_id
 from stmem.models.batched_policy import TokenBank
-from stmem.training.packed_context import context_family
+from stmem.training.packed_context import context_family, flat_promotion_mask
 
 
 @dataclass(eq=False)
@@ -101,11 +102,54 @@ class TreeCut:
     counts: torch.Tensor
     depths: torch.Tensor
     scales: torch.Tensor
+    flat: bool
+
+
+def _flat_cut(cfg, info, position, valid, tokens, block_size):
+    """Return row indices and segment sizes in the serial FLAT reader's order."""
+    conditioning_blocks = (len(info.conditioning) + block_size - 1) // block_size
+    full_execution_blocks, pending = divmod(len(info.execution_prefix), block_size)
+    complete_end = conditioning_blocks + full_execution_blocks
+    occupied = valid.reshape(-1, tokens).any(axis=1)
+    # Each source-local binary counter has one root per set bit in its
+    # nonempty block count. The current execution prefix is a separate root.
+    root_count = (int(occupied[:conditioning_blocks].sum()).bit_count()
+                  + int(occupied[conditioning_blocks:complete_end].sum()).bit_count()
+                  + int(bool(pending) and occupied[complete_end]))
+    _, budget, rng = context_family(cfg, position, root_count)
+    rows = np.flatnonzero(valid)
+    # Only the visual modality is enabled here. The two possible FLAT groups
+    # occur in archive order: conditioning followed by execution.
+    source = rows >= conditioning_blocks * tokens
+    groups, codes = np.unique(source, return_inverse=True)
+
+    def leaf_id(index):
+        # Stable IDs are only required for exact ties between random scores.
+        block, slot = divmod(int(rows[index]), tokens)
+        if block < conditioning_blocks:
+            frames, source = info.conditioning, "conditioning"
+        else:
+            block -= conditioning_blocks
+            frames, source = info.execution_prefix, "execution"
+        frames = frames[block * block_size : (block + 1) * block_size]
+        completed = source == "conditioning" or len(frames) == block_size
+        prefix = source + (":complete" if completed else ":prefix")
+        return f"{stable_id(prefix, (f.event_id for f in frames))}:visual:{slot}"
+
+    selected = flat_promotion_mask(codes, len(groups), budget, rng, leaf_id)
+    explicit = rows[selected]
+    segments = [rows[(codes == group) & ~selected] for group in range(len(groups))]
+    sizes = [1] * len(explicit) + [len(segment) for segment in segments if len(segment)]
+    return np.concatenate([explicit, *segments]), sizes
 
 
 def _plan_cut(cfg, packed, positions, geometry):
     if len(positions) != len(packed.metadata):
-        raise ValueError("Scratch TREE needs one sampler position per decision")
+        raise ValueError("Live compact history needs one sampler position per decision")
+    families = {name.upper() for name, weight in cfg["training"]["context_mix"].items() if weight}
+    if families not in ({"TREE"}, {"FLAT"}):
+        raise ValueError("Live compact history requires exclusively random TREE or FLAT")
+    flat = families == {"FLAT"}
     tokens = cfg["model"]["visual_tokens"]
     block_size = packed.block_size
     quotas = [tokens // block_size + int(i < tokens % block_size) for i in range(block_size)]
@@ -113,11 +157,17 @@ def _plan_cut(cfg, packed, positions, geometry):
     frontiers = []
     sources, lengths, depths, scales = [], [], [], []
     for owner, (info, position) in enumerate(zip(packed.metadata, positions)):
+        if flat:
+            rows, counts = _flat_cut(cfg, info, position, geometry[owner, :, 3], tokens, block_size)
+            sources.append(rows + owner * geometry.shape[1])
+            frontiers.append(len(counts))
+            lengths.extend(counts)
+            depths.extend(int(count > 1) for count in counts)
+            scales.extend([0] * len(counts))
+            continue
         anchors = geometry[owner, :, :3].astype(np.float64)
         roots = _roots(info, geometry[owner, :, 3], tokens, block_size)
-        method, budget, rng = context_family(cfg, position, len(roots))
-        if method != "TREE":
-            raise ValueError("Scratch TREE training requires tree-only context selection")
+        _, budget, rng = context_family(cfg, position, len(roots))
         # Use the encoder's FP32 center clocks, including their tie semantics.
         blocks = packed.history.owner == owner
         times = np.repeat(packed.history.times[blocks].numpy(), quotas, axis=1).reshape(-1)
@@ -131,7 +181,7 @@ def _plan_cut(cfg, packed, positions, geometry):
     rows = np.concatenate(sources) if sources else np.empty(0, dtype=np.int64)
     return TreeCut(tuple(positions), tuple(frontiers), geometry.shape[1], torch.from_numpy(rows),
                    torch.tensor(lengths, dtype=torch.long), torch.tensor(depths, dtype=torch.float32),
-                   torch.tensor(scales, dtype=torch.float32))
+                   torch.tensor(scales, dtype=torch.float32), flat)
 
 
 def prepare_tree_cut(cfg, packed, positions):
@@ -171,7 +221,7 @@ def prepare_tree_cut(cfg, packed, positions):
 def random_tree_bank(policy, history, packed, positions):
     """Reduce whole frontiers on-device with gradients to every encoded leaf."""
     if policy.encoder.history_events_enabled:
-        raise ValueError("Scratch TREE training requires the visual-only historical tokenizer")
+        raise ValueError("Live compact training requires the visual-only historical tokenizer")
     if not history.valid.shape[1]:
         return history
     cut = packed.tree_cut
@@ -179,7 +229,7 @@ def random_tree_bank(policy, history, packed, positions):
         geometry = torch.cat((history.metadata[..., :3], history.valid[..., None]), dim=-1)
         cut = _plan_cut(policy.config, packed, positions, geometry.detach().cpu().numpy())
     if cut.positions != tuple(positions) or cut.history_width != history.valid.shape[1]:
-        raise ValueError("Prepared TREE cut does not match the sampled minibatch")
+        raise ValueError("Prepared history cut does not match the sampled minibatch")
     if not len(cut.source_rows):
         return TokenBank(history.content[:, :0], history.metadata[:, :0], history.valid[:, :0], history.log_count[:, :0])
 
@@ -198,6 +248,10 @@ def random_tree_bank(policy, history, packed, positions):
     lower = reduce(metadata[:, [3, 4, 5, 9, 12]], "min")
     upper = reduce(metadata[:, [6, 7, 8, 10, 11]], "max")
     flags = metadata.index_select(0, counts.cumsum(0) - counts)[:, 16:22]
+    if cut.flat:
+        # FLAT pools all unselected leaves of a source into one disconnected
+        # residual, which may contain both completed blocks and a pending one.
+        flags = torch.cat((reduce(metadata[:, 16:17], "min"), (counts > 1)[:, None], flags[:, 2:]), dim=1)
     log_count = counts.float().log()
     stats = torch.stack((log_count, cut.depths.to(device) / 16, cut.scales.to(device).log1p()), dim=1)
     meta = torch.cat((anchors, lower[:, :3], upper[:, :3], lower[:, 3:4], upper[:, 3:5],

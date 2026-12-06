@@ -7,6 +7,7 @@ import torch
 
 from test_cached_context_loader import fixture  # noqa: F401 -- synthetic pytest fixture
 from test_packed_context import indexed  # noqa: F401 -- synthetic pytest fixture
+from stmem.evaluation.robomme_adapter import ResetResult
 from stmem.evaluation.runner import OnlinePolicy
 from stmem.evaluation.utility_router import evaluation_settings
 from stmem.inspection.refinement_data import UtilityDataReader
@@ -44,24 +45,28 @@ def test_frozen_cached_and_freshly_encoded_supervision(indexed, family):  # noqa
         torch.testing.assert_close(left[cached_order], right[live_order], rtol=2e-5, atol=2e-5)
 
 
-def test_panel_endpoints_resume_and_deploy(tmp_path, fixture, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("initialization,family", [
+    ("scratch", "tree"), ("teacher_trainable_tokenizer", "tree"), ("teacher_trainable_tokenizer", "flat"),
+])
+def test_panel_endpoints_resume_and_deploy(tmp_path, fixture, monkeypatch, initialization, family):  # noqa: F811
     cfg, data, policy, _ = fixture
     cfg["training"].update(
-        context_mix={"tree": 1},
-        student_initialization="scratch",
+        context_mix={family: 1},
+        student_initialization=initialization,
         periodic_rollouts={"router_fit_states": 4, "execute_actions": 2},
     )
     cfg["model"]["budget"] = 16
     config = tmp_path / "config.json"
     config.write_text(json.dumps(cfg))
     checkpoint = tmp_path / "student.pt"
+    dependencies = {} if initialization == "scratch" else {"teacher": "a" * 64}
     torch.save(
         {
             "stage": "compact",
             "step": 42,
             "model": policy.state_dict(),
             "config": cfg,
-            "provenance": {"data": data.identity, "dependencies": {}},
+            "provenance": {"data": data.identity, "dependencies": dependencies},
         },
         checkpoint,
     )
@@ -69,13 +74,22 @@ def test_panel_endpoints_resume_and_deploy(tmp_path, fixture, monkeypatch):  # n
     monkeypatch.setattr(fitter, "ENDPOINTS", (1, 3))
     result = fitter.run(config, checkpoint, output, device="cpu")
     assert set(result["router_sha256"]) == {"1", "3"}
+    assert result["identity"]["teacher_sha256"] == dependencies.get("teacher")
+    episode = data.episode(0)
     first, last = sorted(output.glob("*.pt"))
     for path in (first, last):
         router, saved = load_utility_router(
-            path, expected_student_sha256=result["student_sha256"], expected_reader="tree"
+            path, expected_student_sha256=result["student_sha256"], expected_reader=family
         )
         cfg["evaluation"].update(split="val", utility_routing=evaluation_settings(saved))
-        assert OnlinePolicy(policy, cfg, "TREE", 16, router=router).utility_router.router is router
+        online = OnlinePolicy(policy, cfg, family.upper(), 16, router=router)
+        online.reset(ResetResult(episode.conditioning, episode.execution[0], episode.goal), seed=43)
+        for frame in episode.execution[1:9]:
+            online.observe(frame)
+        actions, metrics = online.decide()
+        assert torch.isfinite(actions).all() and len(actions) == cfg["model"]["horizon"]
+        assert sum(metrics["represented_leaf_counts"]) == metrics["archive_fine_leaves"]
+        assert 0 < metrics["history_tokens"] <= 16
         assert saved["identity"]["student_step"] == 42
     earlier = torch.load(first, weights_only=False)["model"]
     later = torch.load(last, weights_only=False)["model"]

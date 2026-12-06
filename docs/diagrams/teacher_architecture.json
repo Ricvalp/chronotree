@@ -217,7 +217,25 @@
       "tree_scratch": 128,
       "tree_scratch_b512": 512
     },
-    "shared_visual_input": "XYZRGB with frozen OpenAI CLIP RN50 layer1 descriptors from front and wrist cameras"
+    "shared_visual_input": "XYZRGB with frozen OpenAI CLIP RN50 layer1 descriptors from front and wrist cameras",
+    "teacher_initialized_tokenizer_comparison": {
+      "fixed": [
+        "external CLIP",
+        "teacher text encoder"
+      ],
+      "frozen_history_budgets": [
+        512
+      ],
+      "live_visual_input": "fresh encoding of the causal points and frozen CLIP descriptors",
+      "readers": [
+        "random TREE",
+        "random FLAT"
+      ],
+      "trainable_history_budgets": [
+        512,
+        128
+      ]
+    }
   },
   "source_sha256": {
     "configs/base.yaml": "16afd4397ee5ea570a5a25e5ffaeb6ba9dbd5302b98fcef0d340f3ac62b611b5",
@@ -233,13 +251,13 @@
     "configs/teacher_fv_prop_10hz.yaml": "0cd5369a3f021aae9f101705b2b65112a50d8eebf84c4dda1fc8158939564a24",
     "hpc/cache_hierarchy.py": "5d687e928add05cc205a05c34b3863d4a8db62294ce5bdc2d9e94a4dcc08a16f",
     "hpc/evaluate.py": "567eb74173fa359e788cab822ec625576683817ea3bfa00aeee54c29151e1633",
-    "hpc/reader_students.py": "14c40642f358f43cf1d1081a8a76c1d92c9205750a2b82a7adf1ab9e990749dd",
+    "hpc/reader_students.py": "1b0263c5064ecd5807db7e9f886344cf91b69c59125f2b27e3622afeb2fc7427",
     "hpc/router_architectures.py": "1fa0a96691100267bd5e0680be0ab31f62a4ded7220e4cc46093e83523d2bc7d",
     "hpc/student_utility.py": "fab684a03eb64209d0d6671b9d5add7f284a017fcecb6906a0508de1a42d150e",
-    "hpc/train_compact.py": "588a417d95a6e09f04a905288ff5454bfffd1b4de58966880f472dd803c8f846",
-    "src/stmem/config.py": "26a4d6a35b54517a15a1797f31e9af300ecba5db02ff45d8dcafc38b53f9952b",
+    "hpc/train_compact.py": "f95d1b140ddee591a9ecbc28bd4a435dd4c88d9101d00a6099795e2b3a05e87b",
+    "src/stmem/config.py": "1497368203fcc4dbc9f29491ae675d36e73bbb97183892289e21693df1bd8cfb",
     "src/stmem/data/cache.py": "468f2da90e06af986c6f0a978ee34531e98110d783365f33179538aea3e4a0b6",
-    "src/stmem/data/cache_source.py": "15b5f74a6e342163dfaa36552954114e56edf21312f78cd0e7b5db72d5416c08",
+    "src/stmem/data/cache_source.py": "f13324fcf75f19780811866d6814e8ad8b77c7d71fcfe154f37ddebe931c7b87",
     "src/stmem/data/canonical.py": "bdfa34d88e39ea779fca1bbdaab8853a4aac20a8a167936f2802999296189606",
     "src/stmem/data/center_sampling.py": "829973de64ed8909a3386627ae1e4575f3b3b294685b1df4af5062a07b976cdc",
     "src/stmem/data/dataset.py": "d8fc93bc9eef5d797b0b66f410df509f3a3b585638b8385ee1d1c59fca222d52",
@@ -264,26 +282,26 @@
     "src/stmem/memory/utility_routing.py": "3fd75a8de20919988955d0e1b21bbb15279e90e5d03944fcc3377f5d667deb3e",
     "src/stmem/models/action_flow.py": "0f4e91469f7ff1726e2835ae5d370eee7a4fc75b7c76b3683c5c37df0976db6e",
     "src/stmem/models/attention_diagnostics.py": "1456e5645ccc4706e4615bf7b87b42e5cdf0105c8dcd3d57b686c7afa17ba5bd",
-    "src/stmem/models/batched_policy.py": "83b1cfeaa38d028ba5b9c81c8b5b2d5c1c0407065357be657cd95e270f5b7a1c",
+    "src/stmem/models/batched_policy.py": "aabeafabf3b37a356bc11de71da555af01a2484ced72046964ebe8804552cc02",
     "src/stmem/models/batched_spacetime.py": "3cf7da97a09b741df55129fb60f4337b4ea43e8a08f8260c92a81f6a7e00fbe0",
     "src/stmem/models/event_encoder.py": "57ba8a74b18c72345533ba38d947fb9f2932c47d2bc9262f93a03e2a06c3cd54",
     "src/stmem/models/metadata_adapter.py": "4f0c8a4843950ef4e9aa65ceb77c27b9dbe446b0cfb0e3aa5756003cf4332fca",
-    "src/stmem/models/policy.py": "a04780e8f2ad38b436cd8d400aaa7b6db5f42f52c10a69680430493cdcd47089",
-    "src/stmem/models/random_tree_batch.py": "c736265a9d509ef384a724b4838055b06cd6240151017c342405f257eb9d2207",
+    "src/stmem/models/policy.py": "cca2886a717d38f676fd76679d9d60e3d6c186c48305eda7d0428b8de58c6bc9",
+    "src/stmem/models/random_tree_batch.py": "4669dacc18dc7a782ee480fd5fafac2b55819ec06458eb65c899656e0a4fb3b8",
     "src/stmem/models/router.py": "1989ccdc0d8f7a9a571b1142df8a8ca983a205d276f0dd2790072e01440a19ad",
     "src/stmem/models/spacetime_encoder.py": "0337f2550eb2e159737bc328569e203bb20d22b9272738c34e022887d8883265",
     "src/stmem/models/text_encoder.py": "84fafb56b901b9883e0f6ef548574a885f77f35d5960dfb2d6df5290b4a5e503",
     "src/stmem/tracking.py": "9ff8a978c54d4f95797626f7892efada31f3023b6e4f1b0f238c7fb3cbb652c0",
-    "src/stmem/train.py": "21a53922ecd1c3ce484abba95d65a7bf0718e546e04e26d6ec60e1f195da89e3",
-    "src/stmem/training/attention.py": "c1b98642d45a0e0c022e1a97006e5f5698a25f2f276d58713b82143cb25cff4a",
+    "src/stmem/train.py": "be38ae955bf66fecc1a489668e323788213f3cea589383fdb921d05345ba2a74",
+    "src/stmem/training/attention.py": "339ac786eea8dd01a900dedf3fe5d0a09da264a6a0035355c442798a0de3242d",
     "src/stmem/training/cached_loader.py": "114d778cc341abad617c4764bd732d5a54e9f0edbe598b75f1c5de2ef506daea",
     "src/stmem/training/cached_policy.py": "bb8a89e7ebd3210518d7bf571244ac2928984a580e6b9a8548d6e5241977f2e1",
     "src/stmem/training/data.py": "03087648268b66c563ab8834d120ca4954d813515ec84a092dc6765f4923d3e0",
-    "src/stmem/training/loader.py": "a1fd8e2ccd7c808733bdce9a49220ff334ea01144ce127fe017c3c55b2e40336",
+    "src/stmem/training/loader.py": "cc19dae8ef070a36552fed2539253f6895b51320d92cc1d5de4b9a2db690e148",
     "src/stmem/training/logging_options.py": "9ce7fd895a3f28de3b0c2fcbf566c24d0bdc59119e1657f6a7db3093ab554d67",
-    "src/stmem/training/packed_context.py": "ec74f80e1ad51c579c8ebb144b88291e754973f4965ff69b0d1db0821f0ed5d1",
+    "src/stmem/training/packed_context.py": "b211ccf89366b81019eacaeeb6983134d51e83b9c0fa2c417749f7927d3e4566",
     "src/stmem/training/periodic_rollouts.py": "6e09d0b8aef25adc224f5d1b540e39b1be369ab50c872ad2870499340a099945",
-    "src/stmem/training/periodic_router_fit.py": "9844e2342bd520ae5fce037d3a80191a63023333269d1e348242f8daa457e9fe",
+    "src/stmem/training/periodic_router_fit.py": "6c87c16219c9420adeed723359d3d6a455f91763f1cdfa6ed447f28acfe46387",
     "src/stmem/training/router_inputs.py": "9a78a109750da97fa94d300f8207bacdd376f33dd28c89d5d33c580b1774bd1d",
     "src/stmem/training/routers.py": "99c6a0e72b3024740c633975045713daf9ff171999f58bf49281ee90a3c597ac",
     "src/stmem/training/utility_study.py": "228ee166e171201ae1b850521c0235d57e7be94f1ed170e44d5cb878219394c5",

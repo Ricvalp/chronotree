@@ -299,6 +299,12 @@ def snapshot():
                 "frozen_encoder_arms": ["random TREE", "random FLAT", "effect-selected TREE during training"],
                 "scratch_arm": "random TREE with a freshly initialized CLIP descriptor projection, point-cloud tokenizer, goal encoder and action policy",
                 "scratch_history_budgets": {"tree_scratch": 128, "tree_scratch_b512": 512},
+                "teacher_initialized_tokenizer_comparison": {
+                    "readers": ["random TREE", "random FLAT"],
+                    "frozen_history_budgets": [512], "trainable_history_budgets": [512, 128],
+                    "fixed": ["external CLIP", "teacher text encoder"],
+                    "live_visual_input": "fresh encoding of the causal points and frozen CLIP descriptors",
+                },
                 "decoder_input": "current visual tokens, goal, source clocks and exact-cover history",
                 "rollout_reader": "matched random packet, 5k and 10k learned packet routers, one frozen student and 200 validation episodes each",
             },
@@ -1423,7 +1429,7 @@ def frozen_vision(file, facts):
         "frozen",
         "Frozen RGB features · matched state-input experiment",
         "FV-Prop and FV-NoProp share visual evidence, initial shared weights, clocks, action cadence and training budget",
-        height=4500,
+        height=4650,
     )
     p.section(48, 225, 1704, "01  SAME FRAME-LOCAL VISUAL PIPELINE IN BOTH ARMS")
     source = p.card(
@@ -1836,6 +1842,15 @@ def frozen_vision(file, facts):
             "Gradients through region means train the projection and tokenizer.",
             "The goal encoder and action head also train from scratch.",
         ], tone="decoder", size=18,
+    )
+    p.card(
+        48, 4420, 1704, 150,
+        "Teacher-initialized point tokenizer · frozen versus trainable",
+        [
+            "Frozen tokenizer: random TREE or FLAT reads up to 512 historical tokens from the teacher cache.",
+            "Trainable tokenizer: random TREE or FLAT reads up to 128 or 512 tokens. Action gradients update the visual projection and encoder.",
+            "Each new rollout uses the student snapshot's tokenizer. The external CLIP backbone and teacher text encoder stay frozen.",
+        ], tone="visual", size=18,
     )
 
 

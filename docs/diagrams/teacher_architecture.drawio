@@ -696,7 +696,7 @@
     </mxGraphModel>
   </diagram>
   <diagram id="frozen" name="05 · Frozen vision">
-    <mxGraphModel dx="1800" dy="4500" grid="0" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1800" pageHeight="4500" math="0" shadow="0" background="#FFFFFF" adaptiveColors="none">
+    <mxGraphModel dx="1800" dy="4650" grid="0" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1800" pageHeight="4650" math="0" shadow="0" background="#FFFFFF" adaptiveColors="none">
       <root>
         <mxCell id="0" />
         <mxCell id="1" value="Architecture" parent="0" />
@@ -738,7 +738,7 @@
           </mxCell>
         </object>
         <mxCell id="frozen-9" value="CHRONOTREE  /  Matched FV-Prop / FV-NoProp experiment     •     Click page tabs or linked blocks · hover for details · all shapes are editable" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;overflow=hidden;fontFamily=Arial;fontSize=14;fontColor=#64748B;fontStyle=0;spacing=0;" vertex="1" parent="1">
-          <mxGeometry as="geometry" x="48" y="4452" width="1690" height="30" />
+          <mxGeometry as="geometry" x="48" y="4602" width="1690" height="30" />
         </mxCell>
         <mxCell id="frozen-10" value="01  SAME FRAME-LOCAL VISUAL PIPELINE IN BOTH ARMS" style="text;html=1;align=left;verticalAlign=middle;whiteSpace=wrap;overflow=hidden;fontFamily=Arial;fontSize=19;fontColor=#475569;fontStyle=1;spacing=0;" vertex="1" parent="1">
           <mxGeometry as="geometry" x="48" y="225" width="1704" height="35" />
@@ -919,6 +919,11 @@
         <object id="frozen-51" label="&lt;b&gt;From scratch · frozen CLIP, trainable point tokenizer&lt;/b&gt;&lt;br&gt;&lt;br&gt;Each XYZRGB point carries the same frozen CLIP descriptor.&lt;br&gt;A fresh projection maps its 256 channels to 128. The point&lt;br&gt;tokenizer encodes each causal block using its current weights.&lt;br&gt;Random TREE splits cover the leaves with up to 128 or 512 tokens.&lt;br&gt;Gradients through region means train the projection and tokenizer.&lt;br&gt;The goal encoder and action head also train from scratch." tooltip="From scratch · frozen CLIP, trainable point tokenizer&#10;Each XYZRGB point carries the same frozen CLIP descriptor.&#10;A fresh projection maps its 256 channels to 128. The point&#10;tokenizer encodes each causal block using its current weights.&#10;Random TREE splits cover the leaves with up to 128 or 512 tokens.&#10;Gradients through region means train the projection and tokenizer.&#10;The goal encoder and action head also train from scratch.">
           <mxCell style="rounded=1;arcSize=10;whiteSpace=wrap;html=1;fillColor=#FFFBEB;strokeColor=#B45309;strokeWidth=1.5;align=left;verticalAlign=top;spacing=16;fontFamily=Arial;fontSize=18;fontColor=#0F172A;shadow=0;" vertex="1" parent="1">
             <mxGeometry as="geometry" x="927" y="4150" width="825" height="250" />
+          </mxCell>
+        </object>
+        <object id="frozen-52" label="&lt;b&gt;Teacher-initialized point tokenizer · frozen versus trainable&lt;/b&gt;&lt;br&gt;&lt;br&gt;Frozen tokenizer: random TREE or FLAT reads up to 512 historical tokens from the teacher cache.&lt;br&gt;Trainable tokenizer: random TREE or FLAT reads up to 128 or 512 tokens. Action gradients update the visual projection and encoder.&lt;br&gt;Each new rollout uses the student snapshot&amp;#x27;s tokenizer. The external CLIP backbone and teacher text encoder stay frozen." tooltip="Teacher-initialized point tokenizer · frozen versus trainable&#10;Frozen tokenizer: random TREE or FLAT reads up to 512 historical tokens from the teacher cache.&#10;Trainable tokenizer: random TREE or FLAT reads up to 128 or 512 tokens. Action gradients update the visual projection and encoder.&#10;Each new rollout uses the student snapshot's tokenizer. The external CLIP backbone and teacher text encoder stay frozen.">
+          <mxCell style="rounded=1;arcSize=10;whiteSpace=wrap;html=1;fillColor=#EFF6FF;strokeColor=#2563EB;strokeWidth=1.5;align=left;verticalAlign=top;spacing=16;fontFamily=Arial;fontSize=18;fontColor=#0F172A;shadow=0;" vertex="1" parent="1">
+            <mxGeometry as="geometry" x="48" y="4420" width="1704" height="150" />
           </mxCell>
         </object>
       </root>

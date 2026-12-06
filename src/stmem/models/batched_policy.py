@@ -735,7 +735,7 @@ def batch_context(
         packed_batch is None or evidences is not None or record_lists is not None
         or perceiver or not policy.history_enabled
     ):
-        raise ValueError("Scratch TREE selection requires freshly encoded packed history")
+        raise ValueError("Live compact history selection requires freshly encoded packed history")
     if packed_batch is not None:
         if len(packed_batch.metadata) != len(decisions):
             raise ValueError("Packed inputs must contain one entry per decision")

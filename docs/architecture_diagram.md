@@ -65,8 +65,11 @@ The teacher and compact action head remain frozen. See
 
 Section 9 shows the single-reader compact students. All use
 XYZRGB points with frozen OpenAI CLIP RN50 layer1 descriptors from the front
-and wrist cameras. Three start from the accepted teacher and use its cached
-encoder outputs. The scratch students read the per-point descriptors during training
+and wrist cameras. The frozen-tokenizer students start from the accepted teacher and use its cached
+encoder outputs. Teacher-initialized students can also update the visual projection and point-cloud
+tokenizer together with the policy, using random TREE or FLAT reads at 128 or 512 historical tokens.
+Their task encoder stays frozen and their rollout uses the tokenizer from the same student snapshot.
+The scratch students read the per-point descriptors during training
 and learn their own 256 → 128 projection, point-cloud tokenizer, goal encoder
 and action policy. Their random TREE frontiers use a fixed history budget of
 128 or 512 tokens, depending on the job. Each frontier partitions freshly
