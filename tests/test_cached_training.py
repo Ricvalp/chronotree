@@ -80,7 +80,7 @@ def test_cached_context_workers_with_two_ddp_ranks(tmp_path, cached_pipeline, in
 
 @pytest.mark.parametrize("indexed,world", [(False, 1), (True, 1), (True, 2)],
                          ids=["legacy", "indexed", "indexed_ddp"])
-def test_cached_worker_stop_resume_matches_uninterrupted(tmp_path, cached_pipeline, indexed, world):
+def test_cached_worker_stop_resume_matches_uninterrupted(tmp_path, cached_pipeline, indexed, world, monkeypatch):
     if world > 1 and not torch.distributed.is_available():
         pytest.skip("DDP unavailable")
     cfg, _ = cached_pipeline
@@ -103,12 +103,24 @@ def test_cached_worker_stop_resume_matches_uninterrupted(tmp_path, cached_pipeli
     stop.unlink()
     # A runtime-only deeper queue must keep the old configuration/provenance,
     # per-position noise and exact optimizer updates across a checkpoint.
-    result = _run(resumed_path, "--resume", checkpoint, "--stop-file", stop, "--prefetch-factor", "2", world=world)
+    options = ["--prefetch-factor", "2"]
+    expected_loader = {"workers": 2, "prefetch_factor": 2, "prefetch_capacity_rank": 4}
+    if indexed and world == 2:
+        from stmem.config import digest
+        from stmem.data.packed_arrays import build_packed_arrays, validate_packed_arrays
+
+        hierarchy = Path(cfg["training"]["hierarchy_cache_root"])
+        packed = build_packed_arrays(hierarchy.parent, hierarchy, tmp_path / "packed")
+        monkeypatch.setenv("STMEM_PACKED_ARRAYS_ROOT", str(packed))
+        options += ["--loader-workers", "1"]
+        expected_loader.update(workers=1, prefetch_capacity_rank=2, packed_arrays_root=str(packed),
+                               packed_arrays_manifest=digest(validate_packed_arrays(hierarchy.parent, hierarchy, packed)))
+    result = _run(resumed_path, "--resume", checkpoint, "--stop-file", stop, *options, world=world)
     assert result.returncode == 0, result.stderr
     actual = torch.load(checkpoint, weights_only=False, map_location="cpu")
     expected = torch.load(tmp_path / "full/seed0/compact/last.pt", weights_only=False, map_location="cpu")
     assert actual["config"] == partial["config"] == resumed
-    assert actual["loader"] == {"workers": 2, "prefetch_factor": 2, "prefetch_capacity_rank": 4}
+    assert actual["loader"] == expected_loader
     assert actual["tracking"] == partial["tracking"]  # tracking is disabled in this subprocess fixture
     for key in ("model", "optimizer", "scheduler", "scaler", "rng_by_rank", "sampler", "provenance"):
         _assert_identical(actual[key], expected[key])

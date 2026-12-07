@@ -60,6 +60,44 @@ If a retry repeatedly gets the same unavailable GPUs, pass `--exclude <node>` on
 
 Each allocation requests 36 hours, with a training target of 200k updates. The pretrained CLIP feature extractor and teacher text encoder stay frozen in every run. When the point-cloud tokenizer is trainable, the optimizer updates its CLIP feature projection and point-cloud encoder alongside the policy. Those students encode the observed points with their current weights at training and validation time. The frozen arms reuse the accepted teacher's encoded cache. The live arms use a per-GPU microbatch of 4 and the frozen arms use 64. Use `--dry-run` in place of `--submit` to render the plans or `--arms a2a_03 a2a_04` in place of `--a2a` to select a subset.
 
+## Benchmark the frozen history reader
+
+The frozen TREE and FLAT runs can gather immutable history columns from a read-only memory-mapped file per task. The operating system shares file pages across workers. The original HDF5 caches still supply current observations, text and causal decision roots. TREE uses the same random frontier and FLAT computes residuals over exactly the same unselected leaves. The sidecar is built from the existing frozen teacher cache and hierarchy. It requires additional disk space because it materializes HDF5 virtual columns.
+
+After pushing the changes, run the following from the main checkout on the HPC. Create the worktree once so training allocations that already started can keep using their own revision.
+
+```bash
+cd /hpc/home/phi/rvalperga/chronotree
+git fetch origin
+export STMEM_CODE_ROOT="${PWD}_packed_reader"
+git worktree add --detach "$STMEM_CODE_ROOT" origin/master
+export PYTHONPATH="$STMEM_CODE_ROOT/src:$STMEM_CODE_ROOT"
+packed=/hpc/home/phi/rvalperga/data/chronotree-cache/frozen_140k_packed_v1
+
+.venv/bin/python "$STMEM_CODE_ROOT/hpc/benchmark_frozen_students.py" \
+  --site hpc/site_b200_4gpu.env --packed-root "$packed" --submit
+```
+
+The launcher prints the job IDs and report paths. It builds the missing task shards first (up to four simultaneous one-B200 allocations on `aiq`, CPU conversion), then schedules two successive benchmark allocations with two B200s, 64 CPUs and 192 GiB each. Pass `--cpu-partition defq` if your account has CPU queue access to run the preparation jobs without reserving GPUs. The benchmarks still run on B200s. Each benchmark allocation replays HDF5 and packed arrays at 16 and 24 workers per rank with the same sample sequence and batch size. Each case warms up for 64 updates and measures 1,000. The benchmark includes data loading and pinned buffers. It makes no optimizer updates. Replace `--submit` with `--dry-run` to print the commands, `--estimate` to calculate the binary storage requirement, or `--status` to check cache preparation. Rerunning after a failed build schedules missing tasks and reuses committed episodes.
+
+Read each printed report with the following command, setting `job` to the corresponding **benchmark** job ID.
+
+```bash
+jq -r '.status, (.cases[] | [.backend, .workers_per_rank, .seconds_per_update, .p95_rank_max_wait_seconds] | @tsv)' \
+  "runs/benchmarks/frozen_reader_${job}.json"
+```
+
+Compare sustained `seconds_per_update` for the *same student* and check the sampled peak host memory and shared memory. The report verifies both ranks' final input tensors against the first case. Page caches stay warm across cases. If the packed reader wins, use it at the next checkpointed resume from the same shell. Use the best measured worker count separately for each student if they differ.
+
+```bash
+.venv/bin/python "$STMEM_CODE_ROOT/hpc/reader_students.py" \
+  --site hpc/site_b200_4gpu.env --code-root "$STMEM_CODE_ROOT" \
+  --arms a2a_01 a2a_02 --packed-root "$packed" --workers-per-rank 16 \
+  --resume --submit
+```
+
+The existing allocation keeps its current reader until it ends. The launcher skips active and completed jobs. The switch is recorded in the attempt plan, training manifest and W&B summary. The saved training configuration and optimizer state carry over. These options apply to frozen-tokenizer arms.
+
 ## Training diagnostics and checkpoint evaluation
 
 Every ten optimizer updates the target-free attention probe uses fixed demonstration decisions and a fixed random frontier in the student's own reader family. In W&B, `attention/mass_history` is the fraction of decoder cross-attention on history. `attention/entropy_history_visual` measures how that mass is spread across historical visual tokens. `attention/entropy_all` covers the entire decoder context. The best-of-four arm uses a deployable random TREE frontier for this diagnostic. The probe and the training candidate comparison answer different questions.

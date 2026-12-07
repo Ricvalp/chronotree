@@ -380,7 +380,10 @@ class CachedPolicyDataset(Dataset):
             if hierarchy_root:
                 from stmem.training.packed_context import PackedContextReader
 
-                self._reader = PackedContextReader(self.data.cfg, self.cache_root, hierarchy_root)
+                self._reader = PackedContextReader(
+                    self.data.cfg, self.cache_root, hierarchy_root,
+                    packed_arrays_root=os.environ.get("STMEM_PACKED_ARRAYS_ROOT") or None,
+                )
             else:
                 self._reader = CachedArchiveReader(self.data.cfg, self.cache_root)
             self._decisions = LightweightDecisions(self.data)

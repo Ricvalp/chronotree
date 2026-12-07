@@ -468,3 +468,8 @@ Chromium opened all six pages without text overflow and the added router section
 was visually reviewed. Layout evidence is in
 `runs/architecture_diagram/router_architectures/`. This is a documentation check,
 not a measured architecture improvement.
+
+On the Frozen vision page, the compact loader now shows the optional shared
+memory-mapped history columns. The teacher encodes the same leaves. Decision
+roots, incomplete prefixes, token metadata, FLAT residuals and decoder inputs
+follow the same causal rules with either storage layout.

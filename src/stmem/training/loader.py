@@ -36,11 +36,14 @@ def positive_prefetch_factor(value):
     return result
 
 
-def runtime_loader_settings(cfg, prefetch_factor=None):
+def runtime_loader_settings(cfg, prefetch_factor=None, workers=None):
     """Queue sizing does not change deterministic sample positions or order."""
     factor = positive_prefetch_factor(
         cfg["training"].get("prefetch_factor", 1) if prefetch_factor is None else prefetch_factor)
-    workers = cfg["training"].get("workers", 0)
+    if workers is None:
+        workers = cfg["training"].get("workers", 0)
+    if isinstance(workers, bool) or not isinstance(workers, int) or workers < 0:
+        raise ValueError("Loader workers per rank must be a nonnegative integer")
     return {"workers": workers, "prefetch_factor": factor, "prefetch_capacity_rank": workers * factor}
 
 
@@ -116,13 +119,14 @@ class PolicyBatchLoader:
     """
 
     def __init__(self, data, *, start, steps, batch, rank, world, microbatch, retain_for_retry=False,
-                 prefetch_factor=None):
+                 prefetch_factor=None, workers=None):
         self.data = data
         self.start, self.steps = start, steps
         self.batch, self.rank, self.world = batch, rank, world
         self.microbatch = microbatch
-        self.workers = data.cfg["training"].get("workers", 0)
-        self.prefetch_factor = runtime_loader_settings(data.cfg, prefetch_factor)["prefetch_factor"]
+        settings = runtime_loader_settings(data.cfg, prefetch_factor, workers)
+        self.workers = settings["workers"]
+        self.prefetch_factor = settings["prefetch_factor"]
         self.retain_for_retry = retain_for_retry
         self._loader = None
         self._iterator = None

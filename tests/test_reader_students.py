@@ -260,6 +260,34 @@ def test_a2a_recovery_in_isolated_checkout_keeps_original_run(launcher, monkeypa
         reader_students.ready_plan(plan["startup_plan"])
 
 
+def test_packed_options_preserve_saved_frozen_config_and_pin_manifest(launcher, monkeypatch):  # noqa: F811
+    from stmem.data import packed_arrays
+
+    monkeypatch.setattr(reader_students, "inspect_hierarchy", lambda *_: None)
+    args = ["--site", str(launcher.site), "--cache-name", "memory_fv_seed0", "--arms", "a2a_01"]
+    reader_students.main(args)
+    generated = launcher.repo / "hpc/generated/a2a_01"
+    cfg = (generated / "config.yaml").read_bytes()
+    packed = launcher.repo / "packed"
+    packed.mkdir()
+    (packed / "manifest.json").write_text('{"synthetic_fixture":true}')
+    def validate(leaf, hierarchy, requested):
+        assert leaf == launcher.cache_root and requested == packed and hierarchy.is_relative_to(leaf)
+    monkeypatch.setattr(packed_arrays, "validate_packed_arrays", validate)
+    reader_students.main([*args, "--resume", "--packed-root", str(packed), "--workers-per-rank", "24"])
+    plan = json.loads((generated / "plan.json").read_text())
+    assert (generated / "config.yaml").read_bytes() == cfg
+    script = (generated / "train.sbatch").read_text()
+    assert plan["loader_workers"] == 24 and "--loader-workers 24" in script
+    assert plan["packed_arrays_root"] == str(packed) and "export STMEM_PACKED_ARRAYS_ROOT=" in script
+    reader_students.ready_plan(plan["startup_plan"])
+    (packed / "manifest.json").write_text('{"synthetic_fixture":"changed"}')
+    with pytest.raises(ValueError, match="Packed-array manifest"):
+        reader_students.ready_plan(plan["startup_plan"])
+    with pytest.raises(SystemExit):
+        reader_students.main([*args[:-1], "a2a_03", "--packed-root", str(packed)])
+
+
 def test_best_loss_tracks_optimizer_updates_across_resume(cpu_training, cache_input, tmp_path):  # noqa: F811
     # Synthetic pixel descriptors in the real on-disk CLIP sidecar format.
     cfg, _, _, _ = cache_input

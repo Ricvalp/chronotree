@@ -40,6 +40,7 @@ CACHE_RUNTIME_EXCLUSIONS = frozenset({
     "src/stmem/training/cached_policy.py",
     "src/stmem/training/packed_context.py",
     "src/stmem/data/hierarchy_cache.py",
+    "src/stmem/data/packed_arrays.py",
     "src/stmem/training/gain_labels.py",
     "src/stmem/training/routers.py",
     "src/stmem/training/label_data.py",
@@ -75,7 +76,7 @@ _SELF_PATH = "src/stmem/data/cache_source.py"
 # tree, including config validation, checkpoint I/O and W&B reporting.
 _AUDITED_PROTECTED_SHA256 = "efd7fe6b75c37e5c1c27a0aa5c2f14e0f217ae460f9ad594d5eb3deb115b2d51"
 _AUDITED_LEGACY_SHA256 = "9cddd3ea461824003854f5b0c42595f5f1f975224d4f59ca0be72d0e1e83dc34"
-_AUDITED_IMPLEMENTATION_SHA256 = "84e8e34808e64a6f54ba443fffe542654ebe460377ca0b240dcdbd5cdd55485e"
+_AUDITED_IMPLEMENTATION_SHA256 = "e9e18a6a22083a934c51fafb988f1ac9c5d2756be72ccbeba55e871c3adb86ca"
 
 
 def _implementation_fingerprint(root: Path) -> str:

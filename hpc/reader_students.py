@@ -43,6 +43,7 @@ _A2A_ORIGINAL_SOURCE = "a71bc62b79bda997e9b647518e266db500ac771e5e69c45ade7f879d
 _A2A_DIAGNOSTICS_SOURCE = "711c480c56f5adea5e2eee4631b18bf56f35a76769d1d0b91b3a26892c9d3cfb"
 _A2A_FIXED_SOURCE = "a0507df3fcb9830547e7b6fde15e2f6b6e13ad32c2847e92868f721fe03782f1"
 _RANDOM_MONITOR_SOURCE = "e72ba6ea0e39f82c6c1c3fb5390d62dc4a2a6af90abe7842db297555db6ab24c"
+_PACKED_READER_SOURCE = "daae4dbc66a64eeb61f5b47bfb93222b11746a4355f4131b20ad0eaee739ca9a"
 
 
 def arm_recipe(arm):
@@ -109,6 +110,9 @@ def ready_plan(path):
     # verifies cache and hierarchy identities against its actual data and policy.
     if plan["teacher"]:
         require_hash(plan["teacher"], plan["teacher_sha256"], "Selected teacher")
+    if plan.get("packed_arrays_root"):
+        require_hash(Path(plan["packed_arrays_root"]) / "manifest.json", plan["packed_arrays_manifest_sha256"],
+                     "Packed-array manifest")
 
 
 def launch(repo, code_root, site, args, arm, cfg, teacher, fingerprint):
@@ -144,8 +148,8 @@ def launch(repo, code_root, site, args, arm, cfg, teacher, fingerprint):
         previous_source = None
         if previous and previous["signature"] != signature:
             reviewed_sources = ()
-            if arm in A2A_ARMS and args.resume and fingerprint == _RANDOM_MONITOR_SOURCE:
-                reviewed_sources = (_A2A_ORIGINAL_SOURCE, _A2A_DIAGNOSTICS_SOURCE, _A2A_FIXED_SOURCE)
+            if arm in A2A_ARMS and args.resume and fingerprint in (_RANDOM_MONITOR_SOURCE, _PACKED_READER_SOURCE):
+                reviewed_sources = (_A2A_ORIGINAL_SOURCE, _A2A_DIAGNOSTICS_SOURCE, _A2A_FIXED_SOURCE, _RANDOM_MONITOR_SOURCE)
             elif arm not in A2A_ARMS and args.upgrade_monitoring:
                 reviewed_sources = (_RANDOM_ONLY_SOURCE,)
             previous_source = next((source for source in reviewed_sources
@@ -185,6 +189,11 @@ def launch(repo, code_root, site, args, arm, cfg, teacher, fingerprint):
                     scratch_no_recompute=arm in SCRATCH_BUDGETS and args.scratch_no_recompute)
         if arm in A2A_ARMS:
             plan["job_name"] = arm
+        if args.packed_root is not None:
+            plan["packed_arrays_root"] = str(args.packed_root)
+            plan["packed_arrays_manifest_sha256"] = sha256(args.packed_root / "manifest.json")
+        if args.workers_per_rank is not None:
+            plan["loader_workers"] = args.workers_per_rank
         if code_root != repo:
             plan["code_root"] = str(code_root)
         if previous_source:
@@ -229,6 +238,10 @@ def main(argv=None):
     parser.add_argument("--steps", type=positive_integer, default=200_000)
     parser.add_argument("--candidates", type=int, choices=range(4, 9), default=4)
     parser.add_argument("--scratch-microbatch", type=positive_integer, default=4)
+    parser.add_argument("--packed-root", type=Path,
+                        help="Use verified shared arrays for frozen student history reads")
+    parser.add_argument("--workers-per-rank", type=positive_integer,
+                        help="Runtime loader workers per frozen training rank (default from the saved configuration)")
     parser.add_argument("--scratch-no-recompute", action="store_true",
                         help="Keep encoder activations on GPU for scratch training; runtime-only, uses more GPU memory")
     parser.add_argument("--eval-every", type=positive_integer, default=2000)
@@ -255,11 +268,18 @@ def main(argv=None):
         # For a scratch-only job, the same published recipe suffices on its own.
         cache_plan = repo / "hpc/generated" / args.cache_name / "plan.json"
         initializations = {arm_recipe(arm)[2] for arm in args.arms}
+        if (args.packed_root is not None or args.workers_per_rank is not None) and initializations != {"teacher"}:
+            parser.error("--packed-root and --workers-per-rank require frozen-tokenizer arms")
         if "teacher" in initializations:
             base, teacher, manifest = inspect_cache(cache_plan)
             leaves = Path(base["paths"]["cache_root"]) / digest(manifest["identity"])[:24]
             hierarchy = default_hierarchy_root(leaves, manifest)
             inspect_hierarchy(leaves, hierarchy)
+            if args.packed_root is not None:
+                from stmem.data.packed_arrays import validate_packed_arrays
+
+                args.packed_root = absolute_path(args.packed_root, repo)
+                validate_packed_arrays(leaves, hierarchy, args.packed_root)
         elif "teacher_trainable_tokenizer" in initializations:
             base, teacher = inspect_selected_teacher(cache_plan)
         elif cache_plan.exists():

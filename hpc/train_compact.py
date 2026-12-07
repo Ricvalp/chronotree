@@ -296,7 +296,9 @@ def render_script(plan, site, cfg, *, startup_module="hpc.train_compact"):
     for key in ("WANDB_PROJECT", "WANDB_ENTITY", "WANDB_DIR"):
         if site.get(key):
             exported[key] = site[key]
-    lines.append("unset RANK LOCAL_RANK WORLD_SIZE STMEM_FEATURE_CACHE_ROOT STMEM_SCRATCH_ROOT WANDB_RUN_ID WANDB_RESUME")
+    lines.append("unset RANK LOCAL_RANK WORLD_SIZE STMEM_FEATURE_CACHE_ROOT STMEM_SCRATCH_ROOT STMEM_PACKED_ARRAYS_ROOT WANDB_RUN_ID WANDB_RESUME")
+    if plan.get("packed_arrays_root"):
+        exported["STMEM_PACKED_ARRAYS_ROOT"] = plan["packed_arrays_root"]
     for key, value in sorted(exported.items()):
         lines.append(f"export {key}={shlex.quote(str(value))}")
     guard = f"from {startup_module} import ready_plan; ready_plan(" + repr(plan["startup_plan"]) + ")"
@@ -314,6 +316,8 @@ def render_script(plan, site, cfg, *, startup_module="hpc.train_compact"):
         command += ["--continue-to-step", str(plan["continue_to_step"])]
     if plan.get("runtime_loader") is not None:
         command += ["--prefetch-factor", str(plan["runtime_loader"]["prefetch_factor"])]
+    if plan.get("loader_workers") is not None:
+        command += ["--loader-workers", str(plan["loader_workers"])]
     if plan.get("scratch_no_recompute"):
         command.append("--scratch-no-recompute")
     lines.append("exec " + shlex.quote(str(Path(code_root) / "hpc/run_job.sh"))

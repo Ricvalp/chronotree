@@ -125,6 +125,7 @@ def train_policy(
     scratch_no_recompute=False,
     checkpoint_every=None,
     prefetch_factor=None,
+    loader_workers=None,
     train_until_stopped=False,
     continue_to_step=None,
 ):
@@ -159,7 +160,7 @@ def train_policy(
         raise ValueError("Only teacher checkpoints support matched continuations")
     logging = resolve_logging(cfg, log_every, progress_every_seconds, attention_every)
     checkpointing = resolve_checkpointing(cfg, checkpoint_every)
-    loader_settings = runtime_loader_settings(cfg, prefetch_factor)
+    loader_settings = runtime_loader_settings(cfg, prefetch_factor, loader_workers)
     rank = int(os.environ.get("RANK", "0"))
     directory = run_dir(cfg, stage)
     if fork_from:
@@ -301,6 +302,9 @@ def _train_policy(
     live_student = uses_live_student_tokenizer(cfg)
     cached_compact = stage == "compact" and not live_student
     packed_hierarchy = cached_compact and bool(cfg["training"].get("hierarchy_cache_root"))
+    packed_root = os.environ.get("STMEM_PACKED_ARRAYS_ROOT")
+    if packed_root and not packed_hierarchy:
+        raise ValueError("STMEM_PACKED_ARRAYS_ROOT requires a frozen compact student with a hierarchy cache")
     normalizer_seconds = None
     if stage != "teacher" and initialization != "scratch":
         startup_progress("dependencies_loading")
@@ -328,6 +332,13 @@ def _train_policy(
                 cache.root, cfg["training"]["hierarchy_cache_root"]
             )
             dependencies["hierarchy"] = digest(hierarchy_manifest)
+            if packed_root:
+                from stmem.data.packed_arrays import validate_packed_arrays
+
+                startup_progress("packed_arrays_validating")
+                packed_manifest = validate_packed_arrays(cache.root, cfg["training"]["hierarchy_cache_root"], packed_root)
+                loader_settings.update(packed_arrays_root=str(Path(packed_root).resolve()),
+                                       packed_arrays_manifest=digest(packed_manifest))
         if study:
             if dependencies["teacher"] != study["teacher_sha256"]:
                 raise ValueError("Student study teacher identity changed")
@@ -522,7 +533,7 @@ def _train_policy(
             "training/checkpointing": checkpointing,
             "training/feature_io": feature_io_settings,
             "training/input_pipeline": (
-                "packed_hierarchy_workers_v1" if packed_hierarchy
+                "mmap_hierarchy_workers_v1" if packed_root else "packed_hierarchy_workers_v1" if packed_hierarchy
                 else "cached_context_workers_v1" if cached_compact else "packed_observations_v1"
             ),
         }
@@ -546,7 +557,7 @@ def _train_policy(
     )
     startup_progress(
         "loader_starting",
-        workers_per_rank=cfg["training"].get("workers", 0),
+        workers_per_rank=loader_settings["workers"],
         prefetch_factor=loader_settings["prefetch_factor"],
     )
     loader_started = time.perf_counter()
@@ -568,6 +579,7 @@ def _train_policy(
             microbatch=microbatch,
             retain_for_retry=precision == "fp16",
             prefetch_factor=loader_settings["prefetch_factor"],
+            workers=loader_settings["workers"],
             **loader_options,
         )
     )
@@ -1048,6 +1060,8 @@ def main():
         "--prefetch-factor", type=positive_prefetch_factor,
         help="Upcoming CPU microbatches per worker; runtime-only override, safe to change on resume",
     )
+    parser.add_argument("--loader-workers", type=int,
+                        help="Override the saved DataLoader worker count per GPU for this allocation")
     parser.add_argument(
         "--log-every",
         type=positive_log_every,
@@ -1090,6 +1104,8 @@ def main():
             parser.error("--checkpoint-every applies to policy training, not router training")
         if args.prefetch_factor is not None:
             parser.error("--prefetch-factor applies to policy training, not router training")
+        if args.loader_workers is not None:
+            parser.error("--loader-workers applies to policy training, not router training")
         result = train_router(cfg, resume=args.resume, stop_file=args.stop_file, log_every=args.log_every)
     else:
         result = train_policy(
@@ -1105,6 +1121,7 @@ def main():
             scratch_no_recompute=args.scratch_no_recompute,
             checkpoint_every=args.checkpoint_every,
             prefetch_factor=args.prefetch_factor,
+            loader_workers=args.loader_workers,
             train_until_stopped=args.train_until_stopped,
             continue_to_step=args.continue_to_step,
         )

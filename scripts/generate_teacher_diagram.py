@@ -69,6 +69,7 @@ SOURCES = [
     "src/stmem/data/prepare_features.py",
     "src/stmem/data/dataset.py",
     "src/stmem/data/feature_cache.py",
+    "src/stmem/data/packed_arrays.py",
     "src/stmem/data/feature_prefetch.py",
     "src/stmem/data/stage_features.py",
     "src/stmem/vision/frozen.py",
@@ -265,6 +266,7 @@ def snapshot():
                 "default_workers_per_rank": 16,
                 "default_prefetch_factor": 2,
                 "prefetch_control": "runtime --prefetch-factor; saved training configuration unchanged",
+                "optional_mapped_history": "read-only task mapping shared across workers, chosen by --packed-root",
                 "maximum_cached_episode_indices_per_worker": DEFAULT_MAXIMUM_INDICES,
                 "maximum_index_bytes_per_worker": DEFAULT_MAXIMUM_INDEX_BYTES,
                 "effective_batch": 128,
@@ -1725,10 +1727,10 @@ def frozen_vision(file, facts):
             "FLAT: leaf scan + exact residuals; no tree build.",
             "CURRENT: skip all historical feature payloads.",
             "Return selected content, metadata and masks only.",
-            "No raw point-cloud histories or recursive IPC.",
+            "Optional shared memory-mapped node columns.",
         ],
         tone="visual", size=18,
-        tooltip="training/cached_loader.py and training/packed_context.py. Preserve the same global-position RNG, family mixture, budget and causal leaf coverage. Runtime prefetch factor 2 permits 32 queued or preparing microbatches per GPU without reordering inputs. Bounded episode metadata caching and reuse of each decision's FLAT selection avoid repeated CPU/I/O work. Geometry is loaded before any route that needs spatial balancing. Tree readers select IDs before fetching features; flat residuals depend on the actual selected leaves. Relative ages are computed at read time. The opt-in hpc/student_utility.py study adds matched local versus coherent-packet construction trajectories to half of TREE/FLAT examples, with independent FM randomness, exact coverage and excluded diagnostic episodes. Teacher context and frozen encoders do not change.",
+        tooltip="training/cached_loader.py and training/packed_context.py. Preserve the same global-position RNG, family mixture, budget and causal leaf coverage. Runtime prefetch factor 2 permits 32 queued or preparing microbatches per GPU without reordering inputs. Bounded episode metadata caching and reuse of each decision's FLAT selection avoid repeated CPU/I/O work. Geometry is loaded before any route that needs spatial balancing. The optional task-level read-only mapping shares immutable history columns between workers; roots and the current frame still come from the original HDF5 caches. Tree readers select IDs before fetching features; flat residuals depend on the actual selected leaves. Relative ages are computed at read time. The opt-in hpc/student_utility.py study adds matched local versus coherent-packet construction trajectories to half of TREE/FLAT examples, with independent FM randomness, exact coverage and excluded diagnostic episodes. Teacher context and frozen encoders do not change.",
     )
     compact_gpu = p.card(
         1232, 2565, 520, 350,

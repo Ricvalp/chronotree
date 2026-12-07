@@ -273,15 +273,41 @@ class PackedContextReader:
     """Read indexed contexts with bounded per-worker topology caching."""
 
     def __init__(self, cfg, cache_root, hierarchy_root, *, maximum_indices=DEFAULT_MAXIMUM_INDICES,
-                 maximum_index_bytes=DEFAULT_MAXIMUM_INDEX_BYTES):
+                 maximum_index_bytes=DEFAULT_MAXIMUM_INDEX_BYTES, packed_arrays_root=None):
         self.cfg = cfg
         self.cache_root, self.hierarchy_root = Path(cache_root), Path(hierarchy_root)
         self.width = cfg["model"]["width"]
         self.maximum_indices, self.maximum_index_bytes = maximum_indices, maximum_index_bytes
         self.indices = OrderedDict()
+        self._mapped_episodes = OrderedDict()
         self.index_bytes = 0
         self.base_files, self.hierarchy_files = _Handles(), _Handles()
         self.read_seconds = self.read_bytes = self.hits = self.misses = 0
+        self.packed_arrays = None
+        if packed_arrays_root is not None:
+            from stmem.data.packed_arrays import PackedArrayStore
+
+            self.packed_arrays = PackedArrayStore(
+                packed_arrays_root, leaf_root=self.cache_root, hierarchy_root=self.hierarchy_root,
+            )
+
+    def _mapped_nodes(self, task, episode):
+        if self.packed_arrays is None:
+            return None
+        key = (task, episode)
+        if key in self._mapped_episodes:
+            self.hits += 1
+            self._mapped_episodes.move_to_end(key)
+            return self._mapped_episodes[key]
+        self.misses += 1
+        nodes = self.packed_arrays.episode(task, episode)
+        # These are views of a read-only task mapping. Only the lightweight
+        # Python views are retained privately in each worker.
+        if self.maximum_indices:
+            self._mapped_episodes[key] = nodes
+            if len(self._mapped_episodes) > self.maximum_indices:
+                self._mapped_episodes.popitem(last=False)
+        return nodes
 
     def _read(self, dataset, rows=None):
         started = time.perf_counter()
@@ -308,11 +334,18 @@ class PackedContextReader:
         self.read_bytes += _bytes(array)
         return array
 
-    def _index(self, group, *, geometry=None):
+    def _index(self, group, *, geometry=None, mapped=None):
         # Keep the inspection/audit API's complete study index. Training opts
         # into lazy geometry explicitly, then adds it before template routing.
         if geometry is None:
             geometry = bool(self.cfg["training"].get("utility_study"))
+        if mapped is not None:
+            # Some study contexts deliberately route without spatial metadata.
+            # Expose exactly the same fields as the original HDF5 reader.
+            keys = ("node_id", "children", "count", "source", "modality")
+            if geometry:
+                keys += ("anchor", "time_anchor", "depth")
+            return {field: mapped[field] for field in keys}
         key = group.file.filename, group.name
         found = self.indices.get(key)
         if found is not None:
@@ -344,9 +377,12 @@ class PackedContextReader:
                 self.index_bytes -= removed
         return values
 
-    def _ensure_geometry(self, group, index):
+    def _ensure_geometry(self, group, index, mapped=None):
         """Populate a decision's index even when its size exceeds the LRU cap."""
         if all(field in index for field in ("anchor", "time_anchor", "depth")):
+            return
+        if mapped is not None:
+            index.update({key: mapped[key] for key in ("anchor", "time_anchor", "depth")})
             return
         key = group.file.filename, group.name
         retained = self.indices.get(key)
@@ -358,7 +394,7 @@ class PackedContextReader:
                 if field not in index:
                     index[field] = self._read(nodes[field])
 
-    def _columns(self, group, rows=None, *, include_max=False, index=None):
+    def _columns(self, group, rows=None, *, include_max=False, index=None, mapped=None):
         if int(group.attrs.get("length", -1)) == 0:
             result = _empty_columns(self.width)
             if not include_max:
@@ -368,21 +404,32 @@ class PackedContextReader:
         for key in (*TENSOR_FIELDS, *SCALAR_FIELDS, *STRING_FIELDS):
             if key == "max_content" and not include_max:
                 continue  # Persisted for router statistics; unused by Stage P.
-            value = index[key][rows] if index is not None and key in index else self._read(group[key], rows)
+            if mapped is not None and key != "max_content":
+                started = time.perf_counter()
+                value = mapped[key][rows]
+                self.read_seconds += time.perf_counter() - started
+                self.read_bytes += _bytes(value)
+            elif index is not None and key in index:
+                value = index[key][rows]
+            else:
+                value = self._read(group[key], rows)
             result[key] = torch.from_numpy(value).float() if key in TENSOR_FIELDS else value
         return result
 
-    @staticmethod
-    def _active_leaves(group, decision):
+    def _active_leaves(self, group, decision):
+        nfull = int(decision.attrs["nfull"])
+        prefix = decision.attrs["prefix_key"]
+        prefix = prefix.decode() if isinstance(prefix, bytes) else str(prefix)
+        if self.packed_arrays is not None:
+            return self.packed_arrays.active_leaves(
+                Path(group.file.filename).stem, group.name.lstrip("/"), nfull, prefix,
+            )
         blocks = group["blocks"]
         chosen = [blocks["conditioning"][key] for key in sorted(blocks["conditioning"], key=int)]
-        nfull = int(decision.attrs["nfull"])
         execution = sorted(blocks["execution"], key=int)
         if len(execution) < nfull:
             raise ValueError("Hierarchy does not cover the requested completed execution blocks")
         chosen.extend(blocks["execution"][key] for key in execution[:nfull])
-        prefix = decision.attrs["prefix_key"]
-        prefix = prefix.decode() if isinstance(prefix, bytes) else str(prefix)
         if prefix:
             chosen.append(blocks["prefix"][prefix])
         ranges = [np.arange(int(block.attrs["leaf_start"]), int(block.attrs["leaf_start"]) +
@@ -414,6 +461,7 @@ class PackedContextReader:
         else:
             method, budget, rng = context_family(self.cfg, position, len(roots))
         selection_seconds = time.perf_counter() - started
+        mapped = self._mapped_nodes(info.task, key) if method != "CURRENT" else None
         residual_seconds = 0.0
         selected = _empty_columns(self.width)
         leaves = selected_nodes = None
@@ -422,7 +470,7 @@ class PackedContextReader:
         if study:
             from stmem.training.utility_study import study_context
 
-            index = self._index(hierarchy, geometry=False) if method != "CURRENT" else {}
+            index = self._index(hierarchy, geometry=False, mapped=mapped) if method != "CURRENT" else {}
             leaves = self._active_leaves(hierarchy, entry) if method != "CURRENT" else np.empty(0, dtype=np.int64)
             if method != "CURRENT" and len(leaves) != leaf_count:
                 raise ValueError("Study archive differs from the causal prefix leaf count")
@@ -430,23 +478,23 @@ class PackedContextReader:
             runtime = {}
             context, study_metadata = study_context(
                 index, roots, leaves, self.cfg, position, runtime=runtime,
-                ensure_geometry=lambda: self._ensure_geometry(hierarchy, index),
+                ensure_geometry=lambda: self._ensure_geometry(hierarchy, index, mapped),
             )
             selected_nodes = np.asarray(context["rows"], dtype=np.int64)
             selection_seconds += time.perf_counter() - started
             if context["reader"] == "FLAT":
                 chosen, group_codes, group_names = runtime["flat_arrays"]
-                all_leaves = self._columns(hierarchy["nodes"], leaves, include_max=debug, index=index)
+                all_leaves = self._columns(hierarchy["nodes"], leaves, include_max=debug, index=index, mapped=mapped)
                 started = time.perf_counter()
                 selected = flat_residual_columns(all_leaves, chosen, group_codes, group_names)
                 residual_seconds = time.perf_counter() - started
             elif method != "CURRENT":
-                selected = self._columns(hierarchy["nodes"], selected_nodes, include_max=debug, index=index)
+                selected = self._columns(hierarchy["nodes"], selected_nodes, include_max=debug, index=index, mapped=mapped)
             if len(selected["count"]) != context["token_count"]:
                 raise ValueError("Study route token count disagrees with assembled records")
             study_metadata["actual_count"] = context["token_count"]
         elif method in ("TREE", "UNIFORM"):
-            index = self._index(hierarchy)
+            index = self._index(hierarchy, mapped=mapped)
             started = time.perf_counter()
             num_proposals = self.cfg["training"].get("tree_refinement_candidates", 1)
             if num_proposals > 1:
@@ -456,16 +504,16 @@ class PackedContextReader:
             else:
                 selected_nodes = _tree_indices(index, roots, budget, rng, uniform=method == "UNIFORM")
             selection_seconds += time.perf_counter() - started
-            selected = self._columns(hierarchy["nodes"], selected_nodes, include_max=debug, index=index)
+            selected = self._columns(hierarchy["nodes"], selected_nodes, include_max=debug, index=index, mapped=mapped)
         elif method == "FLAT":
-            index = self._index(hierarchy)
+            index = self._index(hierarchy, mapped=mapped)
             started = time.perf_counter()
             leaves = self._active_leaves(hierarchy, entry)
             if len(leaves) != leaf_count:
                 raise ValueError("Indexed flat leaf coverage differs from causal decision metadata")
             chosen, group_codes, group_names = _flat_selection(index, leaves, budget, rng)
             selection_seconds += time.perf_counter() - started
-            all_leaves = self._columns(hierarchy["nodes"], leaves, include_max=debug, index=index)
+            all_leaves = self._columns(hierarchy["nodes"], leaves, include_max=debug, index=index, mapped=mapped)
             started = time.perf_counter()
             selected = flat_residual_columns(all_leaves, chosen, group_codes, group_names)
             residual_seconds = time.perf_counter() - started
@@ -490,4 +538,7 @@ class PackedContextReader:
         self.base_files.close()
         self.hierarchy_files.close()
         self.indices.clear()
+        self._mapped_episodes.clear()
         self.index_bytes = 0
+        if self.packed_arrays is not None:
+            self.packed_arrays.close()
