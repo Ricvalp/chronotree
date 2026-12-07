@@ -91,7 +91,8 @@ def test_direct_online_policy_cannot_bypass_frozen_execution_settings(field, val
         OnlinePolicy(policy, changed, "TREE", 128, router=router)
 
 
-def test_single_evaluation_records_inherited_protocol_before_manifest_and_reuses_it(tmp_path, monkeypatch):
+@pytest.mark.parametrize("without_router", [False, True])
+def test_single_evaluation_records_inherited_protocol_before_manifest_and_reuses_it(tmp_path, monkeypatch, without_router):
     """Actual compact checkpoint loading; synthetic episode, no simulator or GPU."""
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     checkpoint_cfg, cfg = utility_config()
@@ -101,6 +102,7 @@ def test_single_evaluation_records_inherited_protocol_before_manifest_and_reuses
     checkpoint_cfg["training"]["precision"] = "fp32"
     # Test preflight binding from the router header when the input config is old.
     cfg = deepcopy(checkpoint_cfg)
+    cfg["stage"] = "compact"
     policy = MemoryPolicy(cfg)
     checkpoint = tmp_path / "compact.pt"
     torch.save({"config": cfg, "stage": "compact", "model": policy.state_dict()}, checkpoint)
@@ -137,16 +139,21 @@ def test_single_evaluation_records_inherited_protocol_before_manifest_and_reuses
     config_path = tmp_path / "config.yaml"
     config_path.write_text(yaml.safe_dump(cfg))
     output = tmp_path / "evaluation"
+    selection = ["--random-packets", "--execute-actions", "8"] if without_router else ["--router-checkpoint", str(router_path)]
     monkeypatch.setattr(sys, "argv", ["stmem.evaluate", "--config", str(config_path),
-                                     "--checkpoint", str(checkpoint), "--router-checkpoint", str(router_path),
+                                     "--checkpoint", str(checkpoint), *selection,
                                      "--method", "TREE", "--output", str(output)])
     evaluate.main()
     metadata = json.loads((output / "manifest.json").read_text())
-    assert metadata["config"]["evaluation"]["utility_routing"] == settings()
+    if without_router:
+        assert metadata["config"]["evaluation"]["utility_routing"]["selection"] == "random"
+        assert set(metadata["checkpoints"]) == {str(checkpoint)}
+    else:
+        assert metadata["config"]["evaluation"]["utility_routing"] == settings()
     assert metadata["config"]["model"]["execute"] == 8
     assert metadata["execution_override"]["checkpoint_execute_actions"] == 2
     assert metadata["execution_override"]["replan_primitive_steps"] == 16
     evaluate.main()
-    assert observed == [0] and len(loaded) == 2
+    assert observed == [0] and len(loaded) == (0 if without_router else 2)
     assert file_sha256(checkpoint) == checkpoint_hash
     assert yaml.safe_load(config_path.read_text())["model"]["execute"] == 2

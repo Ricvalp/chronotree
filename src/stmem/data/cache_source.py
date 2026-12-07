@@ -69,12 +69,13 @@ _SELF_PATH = "src/stmem/data/cache_source.py"
 # The attention probe's pinned staging buffers can now be written by its
 # prefetch thread during inference. Cache construction uses the synchronous
 # FeatureRowReader. Router label quotas, fitting and rollout reporting consume
-# the fixed teacher evidence after cache construction.
+# the fixed teacher evidence after cache construction. The offline router
+# sweep and its task-level label recovery also consume this same evidence.
 # Keep those files protected: this migration accepts only this exact source
 # tree, including config validation, checkpoint I/O and W&B reporting.
-_AUDITED_PROTECTED_SHA256 = "6f77a74512c1b6a97b4f3dd34155133c4d774ff2c409f18a073cf7cf06ba0362"
+_AUDITED_PROTECTED_SHA256 = "efd7fe6b75c37e5c1c27a0aa5c2f14e0f217ae460f9ad594d5eb3deb115b2d51"
 _AUDITED_LEGACY_SHA256 = "9cddd3ea461824003854f5b0c42595f5f1f975224d4f59ca0be72d0e1e83dc34"
-_AUDITED_IMPLEMENTATION_SHA256 = "7b1ffa823c14d5473838b59f642b292636dcb1b89556718e1745d4dfda9c0192"
+_AUDITED_IMPLEMENTATION_SHA256 = "84e8e34808e64a6f54ba443fffe542654ebe460377ca0b240dcdbd5cdd55485e"
 
 
 def _implementation_fingerprint(root: Path) -> str:

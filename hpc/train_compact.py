@@ -314,12 +314,6 @@ def render_script(plan, site, cfg, *, startup_module="hpc.train_compact"):
         command += ["--continue-to-step", str(plan["continue_to_step"])]
     if plan.get("runtime_loader") is not None:
         command += ["--prefetch-factor", str(plan["runtime_loader"]["prefetch_factor"])]
-    if plan.get("rollout_routers"):
-        command.append("--rollout-routers")
-        if "router_fit_labels" in plan:
-            command += ["--router-fit-labels", str(plan["router_fit_labels"])]
-        elif "router_fit_states" in plan:
-            command += ["--router-fit-states", str(plan["router_fit_states"])]
     if plan.get("scratch_no_recompute"):
         command.append("--scratch-no-recompute")
     lines.append("exec " + shlex.quote(str(Path(code_root) / "hpc/run_job.sh"))

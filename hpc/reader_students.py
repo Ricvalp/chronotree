@@ -21,8 +21,6 @@ from hpc.train_compact import inspect_cache, inspect_hierarchy, inspect_selected
 from hpc.utility_jobs import validate_resources  # noqa: E402
 from stmem.config import digest, run_dir, validate_config  # noqa: E402
 from stmem.data.hierarchy_cache import default_hierarchy_root  # noqa: E402
-from stmem.training.periodic_rollouts import router_rollout_root  # noqa: E402
-from stmem.training.periodic_router_fit import DEFAULT_FIT_LABELS  # noqa: E402
 from stmem.vision.frozen import resolve_visual_features  # noqa: E402
 
 DEFAULT_ARMS = ("tree_random", "flat_random", "tree_effect", "tree_scratch")
@@ -44,6 +42,7 @@ _RANDOM_ONLY_SOURCE = "f93005cbe9f020f0a853a96e4f628bd31c61335cd7d8e9524f61f12cd
 _A2A_ORIGINAL_SOURCE = "a71bc62b79bda997e9b647518e266db500ac771e5e69c45ade7f879d8ea7cf4b"
 _A2A_DIAGNOSTICS_SOURCE = "711c480c56f5adea5e2eee4631b18bf56f35a76769d1d0b91b3a26892c9d3cfb"
 _A2A_FIXED_SOURCE = "a0507df3fcb9830547e7b6fde15e2f6b6e13ad32c2847e92868f721fe03782f1"
+_RANDOM_MONITOR_SOURCE = "e72ba6ea0e39f82c6c1c3fb5390d62dc4a2a6af90abe7842db297555db6ab24c"
 
 
 def arm_recipe(arm):
@@ -89,7 +88,7 @@ def student_config(base, arm, root, hierarchy, args):
         save_best_loss=True, log_every=1, attention_every=10,
         periodic_rollouts={"enabled": True, "every_steps": args.eval_every,
                            "episodes": args.eval_episodes, "workers": args.eval_workers,
-                           "gpu_index": 0, "execute_actions": 8, "router_evaluation": True},
+                           "gpu_index": 0, "execute_actions": 8},
     )
     cfg["tracking"].update(enabled=True, mode="online", system_stats=True, name=root.name,
                            scenes={"enabled": False})
@@ -122,14 +121,16 @@ def launch(repo, code_root, site, args, arm, cfg, teacher, fingerprint):
         cfg_path = generated / "config.yaml"
         receipt = generated / "submitted.json"
         previous = read_json(receipt) if receipt.exists() else None
-        # Deserialization on resume validates the original training config hash.
-        # Keep that config byte-for-byte; apply the monitoring change at runtime.
-        if args.upgrade_monitoring and cfg_path.exists():
-            legacy = deepcopy(cfg)
-            legacy["training"]["attention_every"] = 0
-            legacy["training"]["periodic_rollouts"].pop("router_evaluation")
-            if yaml.safe_load(cfg_path.read_text()) == legacy:
-                cfg = legacy
+        # Resume validation hashes the saved training config. Hold its original
+        # bytes, even though the trainer now always uses random-only monitoring.
+        if args.resume and cfg_path.exists():
+            saved_cfg = yaml.safe_load(cfg_path.read_text())
+            comparable = deepcopy(saved_cfg)
+            comparable["training"]["periodic_rollouts"].pop("router_evaluation", None)
+            if args.upgrade_monitoring and comparable["training"]["attention_every"] == 0:
+                comparable["training"]["attention_every"] = cfg["training"]["attention_every"]
+            if comparable == cfg:
+                cfg = saved_cfg
         teacher_sha = teacher.get("checkpoint_sha256")
         signature = digest([cfg, fingerprint, teacher_sha])
         if cfg_path.exists() and yaml.safe_load(cfg_path.read_text()) != cfg:
@@ -143,8 +144,8 @@ def launch(repo, code_root, site, args, arm, cfg, teacher, fingerprint):
         previous_source = None
         if previous and previous["signature"] != signature:
             reviewed_sources = ()
-            if arm in A2A_ARMS and args.resume and fingerprint == _A2A_FIXED_SOURCE:
-                reviewed_sources = (_A2A_ORIGINAL_SOURCE, _A2A_DIAGNOSTICS_SOURCE)
+            if arm in A2A_ARMS and args.resume and fingerprint == _RANDOM_MONITOR_SOURCE:
+                reviewed_sources = (_A2A_ORIGINAL_SOURCE, _A2A_DIAGNOSTICS_SOURCE, _A2A_FIXED_SOURCE)
             elif arm not in A2A_ARMS and args.upgrade_monitoring:
                 reviewed_sources = (_RANDOM_ONLY_SOURCE,)
             previous_source = next((source for source in reviewed_sources
@@ -162,18 +163,13 @@ def launch(repo, code_root, site, args, arm, cfg, teacher, fingerprint):
         if not checkpoint.is_file():
             if args.upgrade_monitoring and previous:
                 raise ValueError(f"Cannot resume {name}: missing checkpoint {checkpoint}")
-            if previous_source in (_A2A_ORIGINAL_SOURCE, _A2A_DIAGNOSTICS_SOURCE):
+            if previous and args.resume:
                 metrics = output / "metrics.jsonl"
                 if (any(output.glob("*.pt")) or (output / "partial.json").exists()
                         or (metrics.exists() and metrics.stat().st_size)):
                     raise ValueError(f"Cannot resume {name}: training artifacts exist but {checkpoint} is missing")
                 print(f"{arm}: previous attempt saved no updates; starting at step zero")
         resume = str(checkpoint) if args.resume and checkpoint.exists() else None
-        protocol_path = router_rollout_root(output, args.router_fit_labels) / "protocol.json"
-        budget_key, budget = (("fit_states", args.router_fit_states) if args.router_fit_states is not None
-                              else ("fit_labels", args.router_fit_labels))
-        if protocol_path.exists() and read_json(protocol_path)["router_fit"].get(budget_key) != budget:
-            raise ValueError(f"{name} already has a different router {budget_key} budget; see {protocol_path}")
         logs = generated / "logs"
         logs.mkdir(exist_ok=True)
         h200 = cfg["profile"] == "h200_2gpu"
@@ -185,9 +181,8 @@ def launch(repo, code_root, site, args, arm, cfg, teacher, fingerprint):
                     gpus=2, cpus=64, mem="192G",
                     walltime=args.walltime or ("36:00:00" if arm in A2A_ARMS else "72:00:00"),
                     resume=resume, resume_sha256=sha256(checkpoint) if resume else None,
-                    attention_every=10, rollout_routers=True,
+                    attention_every=10,
                     scratch_no_recompute=arm in SCRATCH_BUDGETS and args.scratch_no_recompute)
-        plan[f"router_{budget_key}"] = budget
         if arm in A2A_ARMS:
             plan["job_name"] = arm
         if code_root != repo:
@@ -220,7 +215,7 @@ def main(argv=None):
     mode.add_argument("--submit", action="store_true")
     parser.add_argument("--resume", action="store_true", help="Resume last.pt; skip complete or active arms")
     parser.add_argument("--upgrade-monitoring", action="store_true",
-                        help="On resume from the original specialist release, enable attention and matched router panels")
+                        help="On resume from the original specialist release, enable attention metrics")
     parser.add_argument("--site", type=Path, default=REPO / "hpc/site_b200_4gpu.env")
     parser.add_argument("--h200-site", type=Path, default=REPO / "hpc/site_h200_2gpu.env",
                         help="Site account, QOS and environment for H200 allocations")
@@ -239,16 +234,9 @@ def main(argv=None):
     parser.add_argument("--eval-every", type=positive_integer, default=2000)
     parser.add_argument("--eval-episodes", type=positive_integer, default=200)
     parser.add_argument("--eval-workers", type=positive_integer, default=4)
-    fit_budget = parser.add_mutually_exclusive_group()
-    fit_budget.add_argument("--router-fit-labels", type=positive_integer,
-                            help=f"Exact packet candidate labels per student snapshot (default {DEFAULT_FIT_LABELS})")
-    fit_budget.add_argument("--router-fit-states", type=positive_integer,
-                            help="Use the previous decision-count protocol for this number of fitting decisions")
     parser.add_argument("--walltime", type=walltime, help="Defaults to 36h for a2a jobs and 72h for the original jobs")
     parser.add_argument("--exclude", help="Comma-separated Slurm node names to avoid for this allocation")
     args = parser.parse_args(argv)
-    if args.router_fit_states is None and args.router_fit_labels is None:
-        args.router_fit_labels = DEFAULT_FIT_LABELS
     if args.a2a:
         args.arms = tuple(A2A_ARMS)
     if args.upgrade_monitoring and not args.resume:

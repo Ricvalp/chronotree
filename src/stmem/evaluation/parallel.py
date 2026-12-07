@@ -21,7 +21,7 @@ import yaml
 
 from stmem.config import load_config, source_revision
 from stmem.evaluation.execution import evaluation_execution_config
-from stmem.evaluation.selection import validate_selection_protocol
+from stmem.evaluation.selection import random_packet_settings, validate_selection_protocol
 from stmem.training.checkpoints import atomic_json, file_sha256
 from stmem.training.runtime import environment_manifest, load_checkpoint
 from stmem.tracking import RunTracker
@@ -187,6 +187,8 @@ def worker_plan(args, output, manifest, devices, *, environment=None, available_
             forwarded += ["--budget", str(args.budget)]
         if args.router_checkpoint is not None:
             forwarded += ["--router-checkpoint", str(args.router_checkpoint.resolve())]
+        if getattr(args, "packet_selection", None) == "random" and args.router_checkpoint is None:
+            forwarded += ["--random-packets"]
         if getattr(args, "selection_family", None) is not None:
             forwarded += ["--selection-family", args.selection_family]
         if args.targeting_diagnostics:
@@ -343,7 +345,7 @@ def main():
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--stop-file", type=Path, default=os.environ.get("STMEM_STOP_FILE"))
     args = parser.parse_args()
-    if args.packet_selection and not args.router_checkpoint:
+    if args.packet_selection == "learned" and not args.router_checkpoint:
         parser.error("--packet-selection requires a utility --router-checkpoint")
     if (not 1 <= args.episode_count <= 50 or args.video_cap < 0 or args.num_gpus < 1
             or args.workers_per_gpu < 1 or args.threads_per_worker < 1
@@ -380,9 +382,16 @@ def main():
                 cfg["evaluation"]["utility_routing"] = settings
             elif args.packet_selection:
                 raise ValueError("--packet-selection requires a utility router")
+        random_packets = args.packet_selection == "random" and not args.router_checkpoint
+        if random_packets:
+            settings = random_packet_settings(cfg, args.method, args.budget or cfg["model"]["budget"],
+                                              args.execute_actions or cfg["model"]["execute"])
+            if cfg["evaluation"].get("utility_routing", settings) != settings:
+                raise ValueError("Random packet settings differ from requested validation protocol")
+            cfg["evaluation"]["utility_routing"] = settings
         validate_selection_protocol(
             args.method, args.selection_family, args.router_checkpoint,
-            checkpoint_stage=checkpoint_stage, split=args.split,
+            checkpoint_stage=checkpoint_stage, split=args.split, random_packets=random_packets,
         )
         cfg, execution_override = evaluation_execution_config(
             checkpoint_cfg, cfg, execute_actions=args.execute_actions, split=args.split,

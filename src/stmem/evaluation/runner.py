@@ -44,17 +44,18 @@ class OnlinePolicy:
         router=None,
         router_hash="",
         selection_family=None,
+        random_packets=False,
         intervention="none",
         routing_controller=None,
     ):
         if budget < 1:
             raise ValueError("History budget must be positive")
-        if selection_family is not None:
+        if selection_family is not None or random_packets:
             from stmem.evaluation.selection import validate_selection_protocol
 
             validate_selection_protocol(
                 method, selection_family, router,
-                checkpoint_stage=cfg.get("stage"), split=cfg["evaluation"]["split"],
+                checkpoint_stage=cfg.get("stage"), split=cfg["evaluation"]["split"], random_packets=random_packets,
             )
         self.policy = policy.eval().requires_grad_(False)
         self.cfg = cfg
@@ -107,7 +108,7 @@ class OnlinePolicy:
             self.utility_router = routing_controller
         from stmem.memory.utility_routing import FEATURE_SCHEMA
 
-        if router is not None and getattr(router, "feature_schema", None) == FEATURE_SCHEMA:
+        if random_packets or getattr(router, "feature_schema", None) == FEATURE_SCHEMA:
             from stmem.evaluation.utility_router import UtilityOnlineRouter
 
             settings = cfg["evaluation"].get("utility_routing")
@@ -116,7 +117,12 @@ class OnlinePolicy:
             if (cfg["model"]["execute"] != settings["protocol"]["execute_targets"]
                     or cfg["model"]["flow_steps"] != settings["protocol"]["flow_steps"]):
                 raise ValueError("Online utility routing must preserve its frozen execution and integration settings")
-            self.utility_router = UtilityOnlineRouter(router, reader=method, budget=budget,
+            if random_packets:
+                from stmem.evaluation.selection import random_packet_settings
+
+                if settings != random_packet_settings(cfg, method, budget, cfg["model"]["execute"]):
+                    raise ValueError("Router-free random packets require the matched random proposal protocol")
+            self.utility_router = UtilityOnlineRouter(router, reader=method, budget=budget, width=m["width"],
                                                        protocol=settings["protocol"],
                                                        controller=settings["controller"],
                                                        selection=settings["selection"])

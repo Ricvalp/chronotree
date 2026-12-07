@@ -109,16 +109,19 @@ class LiveIndexedArchive:
 
 
 class UtilityOnlineRouter:
-    def __init__(self, router, *, reader, budget, protocol, controller="packet", selection="learned"):
+    def __init__(self, router, *, reader, budget, protocol, controller="packet", selection="learned", width=None):
         if controller not in ("packet", "local") or selection not in ("learned", "random", "uniform"):
             raise ValueError("Invalid expert-utility controller or control selection")
-        if router.training or any(parameter.requires_grad for parameter in router.parameters()):
+        if router is None:
+            if selection != "random" or controller != "packet" or width is None:
+                raise ValueError("Router-free selection needs random packets and a known embedding width")
+        elif router.training or any(parameter.requires_grad for parameter in router.parameters()):
             raise ValueError("Online utility router must be frozen")
         if budget != protocol["budget"]:
             raise ValueError("Utility router evaluation must use its trained budget")
         self.router, self.reader, self.budget = router, reader, budget
         self.protocol, self.controller, self.selection = protocol, controller, selection
-        self.width = router.width
+        self.width = width if router is None else router.width
         self.transferred_bytes = 0
 
     def reset(self):
@@ -129,16 +132,20 @@ class UtilityOnlineRouter:
         started = time.perf_counter()
         clocks = torch.tensor([evidence.clocks.get("conditioning", 0.), evidence.clocks.get("execution", 0.)])
         live = LiveIndexedArchive(evidence.archive, self.width, clocks)
-        current = columns_bank(record_columns(evidence.current_records, self.width), clocks, self.width)
-        text = evidence.text.detach().float().cpu()
+        transferred_records = live.records
+        if self.selection == "learned":
+            current = columns_bank(record_columns(evidence.current_records, self.width), clocks, self.width)
+            text = evidence.text.detach().float().cpu()
+            transferred_records = (*live.records, *evidence.current_records)
         # record_columns promotes payloads to float32 before its CPU transfer.
         input_transfer = sum(getattr(record, key).numel() * 4
-                             for record in (*live.records, *evidence.current_records)
+                             for record in transferred_records
                              for key in PAYLOAD_FIELDS if getattr(record, key).device.type != "cpu")
-        if evidence.text.device.type != "cpu":
+        if self.selection == "learned" and evidence.text.device.type != "cpu":
             input_transfer += evidence.text.numel() * 4
         index_seconds = time.perf_counter() - started
-        device = next(self.router.parameters()).device
+        if self.selection == "learned":
+            device = next(self.router.parameters()).device
         rng = random.Random(seed)
         transferred = 0
         hydrated = 0

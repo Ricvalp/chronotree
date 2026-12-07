@@ -72,6 +72,21 @@ def test_empty_and_saturated_history_do_not_fabricate_or_drop_evidence(reader):
         online.select(ev, seed=5)
 
 
+@pytest.mark.parametrize("reader", ["TREE", "FLAT"])
+def test_random_packets_without_weights_match_fitted_random_control(reader):
+    ev = evidence()
+    model = build_scorer(8, 16).eval().requires_grad_(False)
+    protocol = {"budget": 16, "candidate_limit": 8, "packet_max_cost": 8}
+    fitted = UtilityOnlineRouter(model, reader=reader, budget=16, selection="random", protocol=protocol)
+    unfitted = UtilityOnlineRouter(None, width=8, reader=reader, budget=16, selection="random", protocol=protocol)
+    for seed in range(3):
+        reference = fitted.select(ev, seed=seed)
+        result = unfitted.select(ev, seed=seed)
+        assert [r.node_id for r in reference.records] == [r.node_id for r in result.records]
+        assert result.stats["nodes_scored"] == result.stats["utility_feature_records_fetched"] == 0
+        assert result.stats["utility_candidate_proposals"] == reference.stats["utility_candidate_proposals"]
+
+
 def test_packet_controls_and_budget_override_are_explicit():
     checkpoint = {"schema": "utility_router_checkpoint_v1", "utility_protocol": {"budget": 128}}
     assert evaluation_settings(checkpoint)["controller"] == "packet"

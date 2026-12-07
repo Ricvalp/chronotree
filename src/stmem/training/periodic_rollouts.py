@@ -9,26 +9,17 @@ import json
 import math
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import time
 
+from stmem.evaluation.selection import random_packet_settings
 from stmem.evaluation.workload import planned_episodes
 from stmem.training.checkpoints import atomic_checkpoint_link, atomic_json, file_sha256
 
 
 def read_json(path: Path):
     return json.loads(path.read_text())
-
-
-def router_rollout_root(directory, fit_labels=None):
-    root = Path(directory) / "router_rollouts"
-    if fit_labels is None:
-        return root
-    if type(fit_labels) is not int or fit_labels < 1:
-        raise ValueError("Router fit label budget must be a positive integer")
-    return root / f"labels_{fit_labels}"
 
 
 class PeriodicRollouts:
@@ -44,10 +35,6 @@ class PeriodicRollouts:
         self.tracker = tracker
         self.family = family
         options = cfg["training"]["periodic_rollouts"]
-        self.routers = options.get("router_evaluation", False)
-        if type(self.routers) is not bool:
-            raise ValueError("periodic_rollouts.router_evaluation must be boolean")
-        self.phases = ("fit", "random_packet", "router_5k", "router_10k") if self.routers else ("random",)
         self.every_steps = options.get("every_steps", 2000)
         self.episodes = options.get("episodes", 200)
         self.workers = options.get("workers", 4)
@@ -67,24 +54,18 @@ class PeriodicRollouts:
         self.cfg = deepcopy(cfg)
         self.cfg.setdefault("tracking", {})["enabled"] = False
         self.count = math.ceil(self.episodes / max(1, len(cfg["data"]["tasks"])))
-        self.cfg["evaluation"].update(split="val", video_cap=0, episode_count=self.count,
+        self.settings = random_packet_settings(cfg, family.upper(), cfg["model"]["budget"], self.execute)
+        self.cfg["evaluation"].update(utility_routing=self.settings, split="val", video_cap=0, episode_count=self.count,
                                       validation_episode_total=self.episodes)
         protocol = {
-            "family": family, "budget": cfg["model"]["budget"], "selection": "random",
+            "family": family, "budget": cfg["model"]["budget"], "selection": "random_packet",
             "execute_actions": self.execute, "evaluation_seed": cfg["evaluation"]["seed"],
             "planned": [list(key) for key in planned_episodes(self.cfg)],
-            "best_metric": "macro_success",
+            "best_metric": "macro_success", "utility_routing": self.settings,
         }
-        if self.routers:
-            from stmem.training.periodic_router_fit import fit_protocol
-            self.cfg["evaluation"].pop("utility_routing", None)
-            protocol.update(selection="packet", phases=list(self.phases), router_fit=fit_protocol(self.cfg))
-        self.fit_labels = protocol.get("router_fit", {}).get("fit_labels")
-        self.root = (router_rollout_root(self.directory, self.fit_labels) if self.routers
-                     else self.directory / "rollouts")
-        # A new fit budget has its own pending evaluations and best pairs. All
-        # generations still share one lease on the GPU used during training.
-        self.best_directory = self.root if self.fit_labels is not None else self.directory
+        # Older random-frontier and fitted-router panels use different directories.
+        # All training-side protocols share the same GPU lease.
+        self.root = self.directory / "rollouts/random_packet"
         self.planned = protocol["planned"]
         self.root.mkdir(parents=True, exist_ok=True)
         self.lease_path = self.directory / "rollouts/.active.lock"
@@ -97,7 +78,6 @@ class PeriodicRollouts:
         self.pending_path = self.root / "pending.json"
         pending = read_json(self.pending_path) if self.pending_path.exists() else {}
         self.pending = pending.get("step")
-        self.phase = pending.get("phase", self.phases[0])
         self.process = None
         self.next_external_check = 0.0
         self.next_progress_read = 0.0
@@ -118,27 +98,16 @@ class PeriodicRollouts:
     def _panel(self):
         return self.root / f"step_{self.pending:08d}"
 
-    def _router(self):
-        updates = 10000 if self.phase == "router_10k" else 5000
-        return self._panel() / "routers" / f"step_{updates:08d}.pt"
-
     def _output(self):
-        return self._panel() / (self.phase if self.routers else "evaluation")
+        return self._panel() / "evaluation"
 
     def _command(self):
         panel = self._panel()
-        common = ["--config", str(panel / "config.json"), "--checkpoint", str(panel / "checkpoint.pt")]
-        if self.phase == "fit":
-            return [sys.executable, "-u", "-m", "stmem.training.periodic_router_fit", *common,
-                    "--output", str(panel / "routers")]
-        # --resume reuses validated shard manifests/episode files on preemption.
-        selection = (["--router-checkpoint", str(self._router()), "--packet-selection",
-                      "random" if self.phase == "random_packet" else "learned"]
-                     if self.routers else ["--selection-family", self.family])
         return [
-            sys.executable, "-u", "-m", "stmem.evaluation.parallel", *common, *selection,
-            "--output", str(self._output()), "--split", "val", "--method", self.family.upper(),
-            "--episode-count", str(self.count), "--video-cap", "0",
+            sys.executable, "-u", "-m", "stmem.evaluation.parallel",
+            "--config", str(panel / "config.json"), "--checkpoint", str(panel / "checkpoint.pt"),
+            "--packet-selection", "random", "--output", str(self._output()), "--split", "val",
+            "--method", self.family.upper(), "--episode-count", str(self.count), "--video-cap", "0",
             "--num-gpus", "1", "--workers-per-gpu", str(self.workers), "--threads-per-worker", "1",
             "--execute-actions", str(self.execute), "--budget", str(self.cfg["model"]["budget"]),
             "--resume",
@@ -168,24 +137,24 @@ class PeriodicRollouts:
             self._collect(training_step, error=f"Could not launch evaluation: {error}")
             return
         print(json.dumps({"event": "rollout_started", "checkpoint_step": self.pending,
-                          "phase": self.phase, "output": str(self._panel()), "pid": self.process.pid}), flush=True)
+                          "phase": "random_packet", "output": str(self._panel()), "pid": self.process.pid}), flush=True)
 
     def _log_episode_progress(self, training_step, completed):
-        key = (self.pending, self.phase, completed)
+        key = (self.pending, completed)
         if self.last_episode_progress != key:
             self.tracker.log({
                 "rollout_progress/checkpoint_step": self.pending,
-                "rollout_progress/phase": self.phase,
+                "rollout_progress/phase": "random_packet",
                 "rollout_progress/episodes_completed": completed,
                 "rollout_progress/episodes_planned": self.episodes,
-                f"rollout_progress/{self.phase}_percent": 100 * completed / self.episodes,
+                "rollout_progress/random_packet_percent": 100 * completed / self.episodes,
             }, step=training_step)
             self.last_episode_progress = key
 
     def _poll_episode_progress(self, training_step):
         # The coordinator publishes an atomic summary about every 15 seconds.
         # Bound shared filesystem reads while the training rank polls every update.
-        if self.phase == "fit" or not self.tracker.enabled:
+        if not self.tracker.enabled:
             return
         now = time.monotonic()
         if now < self.next_progress_read:
@@ -221,8 +190,7 @@ class PeriodicRollouts:
             return
         with self._lease() as lease:
             if lease is None:
-                # This also covers a still-running legacy random-frontier evaluator
-                # when the trainer restarts with the packet comparison enabled.
+                # A child from a previous allocation can still hold the GPU lease.
                 atomic_json({"step": step, "status": "skipped_busy", "reason": "external_evaluator"},
                             panel / "result.json")
                 self.tracker.log({"rollout/skipped_busy": 1}, step=step)
@@ -230,8 +198,7 @@ class PeriodicRollouts:
             panel.mkdir(exist_ok=True)
             atomic_checkpoint_link(checkpoint, panel / "checkpoint.pt")
             atomic_json(self.cfg, panel / "config.json")
-            self.phase = self.phases[0]
-            atomic_json({"step": step, "phase": self.phase}, self.pending_path)
+            atomic_json({"step": step}, self.pending_path)
             self.pending = step
             self._start_pending(lease, step)
 
@@ -253,124 +220,50 @@ class PeriodicRollouts:
                   "status": "complete", "macro_success": value, "successes": overall["successes"],
                   "episodes": self.episodes, "success_rate": overall["success_rate"], "timeouts": overall["timeouts"],
                   "checkpoint_sha256": manifest["policy_checkpoint_sha256"]}
-        if self.routers:
-            # The random arm receives the 5k endpoint for protocol identity only.
-            fit = read_json(self._panel() / "routers/fit.json")
-            result["candidate_labels"] = self._fit_label_count(fit)
-            if self.fit_labels is not None:
-                result["fit_labels_requested"] = self.fit_labels
-            updates = 10000 if self.phase == "router_10k" else 5000
-            settings = manifest["config"]["evaluation"]["utility_routing"]
-            expected_selection = "random" if self.phase == "random_packet" else "learned"
-            if (settings["controller"] != "packet" or settings["selection"] != expected_selection
-                    or manifest["method"] != self.family.upper() or manifest["budget"] != self.cfg["model"]["budget"]
-                    or manifest["planned"] != self.planned or manifest["split"] != "val"
-                    or manifest["config"]["evaluation"]["seed"] != self.cfg["evaluation"]["seed"]
-                    or manifest["config"]["model"]["execute"] != self.execute
-                    or result["checkpoint_sha256"] != fit["student_sha256"]
-                    or manifest["checkpoints"][str(self._router())] != fit["router_sha256"][str(updates)]):
-                raise ValueError("Router panel manifest differs from frozen checkpoint, roster or routing protocol")
-            result.update(variant=self.phase, selection=expected_selection,
-                          router_sha256=fit["router_sha256"][str(updates)], router_updates=updates)
-        return result
-
-    def _fit_label_count(self, fit):
-        count = fit["labels"]["candidate_labels"]
-        if type(count) is not int or count < 1:
-            raise ValueError("Router fit receipt has an invalid candidate label count")
-        if self.fit_labels is not None:
-            if count != self.fit_labels or fit["identity"]["protocol"].get("fit_labels") != self.fit_labels:
-                raise ValueError(f"Router fit receipt does not match the requested {self.fit_labels} labels")
-        return count
+        if (manifest["config"]["evaluation"]["utility_routing"] != self.settings
+                or manifest["method"] != self.family.upper() or manifest["budget"] != self.cfg["model"]["budget"]
+                or manifest["planned"] != self.planned or manifest["split"] != "val"
+                or manifest["config"]["evaluation"]["seed"] != self.cfg["evaluation"]["seed"]
+                or manifest["config"]["model"]["execute"] != self.execute
+                or result["checkpoint_sha256"] != file_sha256(self._panel() / "checkpoint.pt")):
+            raise ValueError("Random packet panel does not match the checkpoint, episode roster or selection protocol")
+        return {**result, "variant": "random_packet", "selection": "random"}
 
     def _best(self, result):
-        snapshot = self._panel() / "checkpoint.pt"
-        name = f"best_{self.phase}" if self.routers else "best_rollout"
-        receipt = self.best_directory / f"{name}.json"
+        receipt = self.root / "best_rollout.json"
         previous = read_json(receipt) if receipt.exists() else None
         if previous is not None and previous["macro_success"] >= result["macro_success"]:
             return previous
-        if file_sha256(snapshot) != result["checkpoint_sha256"]:
-            raise ValueError("Snapshot changed before best rollout promotion")
-        selected = dict(result)
-        if self.phase in ("router_5k", "router_10k"):
-            if file_sha256(self._router()) != result["router_sha256"]:
-                raise ValueError("Router changed before best rollout promotion")
-            # Publish both immutable files first, then switch the authoritative receipt.
-            pair = self._panel() / f"best_{self.phase}"
-            atomic_checkpoint_link(snapshot, pair / "student.pt")
-            atomic_checkpoint_link(self._router(), pair / "router.pt")
-            selected.update(student_path=str((pair / "student.pt").relative_to(self.best_directory)),
-                            router_path=str((pair / "router.pt").relative_to(self.best_directory)))
-        else:
-            atomic_checkpoint_link(snapshot, self.best_directory / f"{name}.pt")
-        atomic_json(selected, receipt)
-        if self.phase in ("router_5k", "router_10k") and previous is not None:
-            old_pair = self.root / f"step_{previous['step']:08d}" / f"best_{self.phase}"
-            if old_pair != pair and old_pair.exists():
-                shutil.rmtree(old_pair)
-        return selected
+        atomic_checkpoint_link(self._panel() / "checkpoint.pt", self.root / "best_rollout.pt")
+        atomic_json(result, receipt)
+        return result
 
     def _collect(self, training_step, *, error=None):
         step, panel = self.pending, self._panel()
         result = {"step": step, "observed_at_step": training_step}
         metrics = {"rollout/checkpoint_step": step}
-        if self.fit_labels is not None:
-            metrics["rollout/fit_labels_requested"] = self.fit_labels
-            result["fit_labels_requested"] = self.fit_labels
-        scope = f"rollout/{self.phase}_" if self.routers else "rollout/"
+        scope = "rollout/random_packet_"
         if error is None:
             try:
-                if self.phase == "fit":
-                    fit = read_json(panel / "routers/fit.json")
-                    if (fit["status"] != "complete" or fit["student_sha256"] != file_sha256(panel / "checkpoint.pt")
-                            or any(fit["router_sha256"][str(k)] != file_sha256(panel / f"routers/step_{k:08d}.pt")
-                                   for k in (5000, 10000))):
-                        raise ValueError("Router training left incomplete or mismatched endpoints")
-                    count = self._fit_label_count(fit)
-                    result.update(status="complete", candidate_labels=count)
-                    metrics["rollout/fit_candidate_labels"] = count
-                else:
-                    result = self._read_outcome(training_step)
-                    best = self._best(result)
-                    self._log_episode_progress(training_step, result["episodes"])
-                    for key in ("macro_success", "success_rate", "episodes", "timeouts"):
-                        metrics[scope + key] = result[key]
-                    self.tracker.summary({scope + "best_macro_success": best["macro_success"],
-                                          scope + "best_checkpoint_step": best["step"]})
+                result = self._read_outcome(training_step)
+                best = self._best(result)
+                self._log_episode_progress(training_step, result["episodes"])
+                for key in ("macro_success", "success_rate", "episodes", "timeouts"):
+                    metrics[scope + key] = result[key]
+                self.tracker.summary({scope + "best_macro_success": best["macro_success"],
+                                      scope + "best_checkpoint_step": best["step"]})
             except (OSError, KeyError, TypeError, ValueError) as exc:
                 error = str(exc)
         if error is not None:
             result.update(status="failed", error=error, log=str(panel / "evaluation.log"))
         metrics[scope + "failed"] = int(error is not None)
-        if self.routers:
-            atomic_json(result, panel / f"{self.phase}_result.json")
-        self.tracker.log(metrics, step=training_step)
-        print(json.dumps({"event": "rollout_result", "phase": self.phase, **result}), flush=True)
-        self.process = None
-        # The next phase is recoverable as soon as its pending record is committed.
-        # One failed simulation arm does not discard another completed arm.
-        i = self.phases.index(self.phase)
-        if i + 1 < len(self.phases) and not (self.phase == "fit" and error is not None):
-            self.phase = self.phases[i + 1]
-            atomic_json({"step": step, "phase": self.phase}, self.pending_path)
-            self.next_external_check = 0.0
-            return
-        if self.routers:
-            phases = {phase: read_json(panel / f"{phase}_result.json")
-                      for phase in self.phases if (panel / f"{phase}_result.json").is_file()}
-            status = "complete" if all(item["status"] == "complete" for item in phases.values()) else "failed"
-            result = {"step": step, "observed_at_step": training_step, "status": status, "phases": phases}
-            if self.fit_labels is not None:
-                result["fit_labels_requested"] = self.fit_labels
         atomic_json(result, panel / "result.json")
+        self.tracker.log(metrics, step=training_step)
+        print(json.dumps({"event": "rollout_result", "phase": "random_packet", **result}), flush=True)
         self._release_panel()
 
     def _release_panel(self):
         panel = self._panel()
-        if self.routers:
-            for updates in (5000, 10000):
-                (panel / f"routers/step_{updates:08d}.pt").unlink(missing_ok=True)
         (panel / "checkpoint.pt").unlink(missing_ok=True)
         self.pending_path.unlink(missing_ok=True)
         self.pending = None
@@ -402,7 +295,7 @@ class PeriodicRollouts:
             if (panel / "result.json").exists():
                 self._release_panel()
                 return
-            marker = panel / "routers/fit.json" if self.phase == "fit" else self._output() / "complete.json"
+            marker = self._output() / "complete.json"
             if marker.exists():
                 self._collect(training_step)
             elif not (os.environ.get("STMEM_STOP_FILE") and Path(os.environ["STMEM_STOP_FILE"]).exists()):

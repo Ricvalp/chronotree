@@ -156,3 +156,35 @@ def test_panel_endpoints_resume_and_deploy(tmp_path, fixture, monkeypatch, initi
     first.write_bytes(b"changed")
     with pytest.raises(ValueError, match="Previous periodic router fit"):
         fitter.run(config, checkpoint, output, device="cpu")
+
+
+def test_interrupted_label_collection_reuses_task_rows(indexed, monkeypatch, tmp_path):  # noqa: F811
+    cfg, data, policy, cache, hierarchy = indexed
+    cfg['training'].update(context_mix={'tree': 1}, periodic_rollouts={'router_fit_labels': 17})
+    cfg['model']['budget'] = 16
+    policy.eval()
+    policy.freeze_encoders()
+    protocol = fitter.fit_protocol(cfg)
+    original = fitter._task_labels
+    visited = []
+
+    def interrupted(*args):
+        visited.append(args[4])
+        if visited == ['TaskA', 'TaskB']:
+            raise InterruptedError('synthetic preemption')
+        return original(*args)
+
+    reader = UtilityDataReader(data, cfg, cache.root, hierarchy)
+    try:
+        reference, expected = fitter.collect_labels(policy, data, reader, protocol)
+        monkeypatch.setattr(fitter, '_task_labels', interrupted)
+        with pytest.raises(InterruptedError, match='synthetic preemption'):
+            fitter.collect_labels(policy, data, reader, protocol, progress_dir=tmp_path, fit_id='test-checkpoint')
+        with pytest.raises(ValueError, match='Mismatched router labels'):
+            fitter.collect_labels(policy, data, reader, protocol, progress_dir=tmp_path, fit_id='other-checkpoint')
+        table, counts = fitter.collect_labels(policy, data, reader, protocol, progress_dir=tmp_path, fit_id='test-checkpoint')
+        assert visited == ['TaskA', 'TaskB', 'TaskB'] and counts == expected
+        for actual, wanted in zip(table, reference):
+            torch.testing.assert_close(actual, wanted, atol=0, rtol=0)
+    finally:
+        reader.close()

@@ -113,6 +113,8 @@ SOURCES = [
     "hpc/reader_students.py",
     "src/stmem/training/periodic_router_fit.py",
     "src/stmem/training/periodic_rollouts.py",
+    "scripts/evaluate_student_routers.py",
+    "src/stmem/evaluation/student_router_sweep.py",
     "hpc/cache_hierarchy.py",
     "src/stmem/training/attention.py",
     "src/stmem/training/logging_options.py",
@@ -306,7 +308,7 @@ def snapshot():
                     "live_visual_input": "fresh encoding of the causal points and frozen CLIP descriptors",
                 },
                 "decoder_input": "current visual tokens, goal, source clocks and exact-cover history",
-                "rollout_reader": "matched random packet, 5k and 10k learned packet routers, one frozen student and 200 validation episodes each",
+                "rollout_reader": "random packets during training; a separate sweep evaluates 5k and 10k routers and optional matched random on 200 validation episodes per student checkpoint",
             },
             "router_architecture_experiments": {
                 "launcher": "hpc/router_architectures.py",
@@ -1827,7 +1829,7 @@ def frozen_vision(file, facts):
             "Each student learns with a single history reader, TREE or FLAT.",
             "Random TREE splits and FLAT promotions preserve leaf coverage.",
             "A third TREE arm compares random frontiers at equal budget",
-            "using expert flow loss. Validation compares packet routers.",
+            "using expert flow loss. In-training rollouts use random packets.",
             "Current visual tokens, goal and clocks accompany the history.",
         ], tone="visual", size=18,
     )

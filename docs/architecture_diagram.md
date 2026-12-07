@@ -75,9 +75,10 @@ and action policy. Their random TREE frontiers use a fixed history budget of
 128 or 512 tokens, depending on the job. Each frontier partitions freshly
 encoded visual leaves. Gradients pass through each region mean to the tokenizer
 and descriptor projection. The CLIP backbone stays frozen during rollouts as well.
-Each specialist validates a random-packet control and two learned packet routers
-from the same 10,000-update router fit. All three use the same student snapshot,
-the student's reader family, and the same 200 validation episodes.
+Each specialist validates with random packets during training. A separate sweep
+fits a router for each saved student checkpoint and evaluates its 5k and 10k
+endpoints on the same 200 validation episodes. Its optional random control
+uses the same candidate packets, student snapshot and reader family.
 
 The core teacher runs for 100,000 optimizer updates with effective batch 256.
 Its microbatch setting of 64 is a per-device maximum: four GPUs use 64 decisions

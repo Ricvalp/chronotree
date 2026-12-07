@@ -6,6 +6,7 @@ import argparse
 from contextlib import ExitStack
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
 import random
 
@@ -13,9 +14,10 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
-from stmem.config import dependency, digest, uses_live_student_tokenizer
+from stmem.config import dependency, digest, source_revision, uses_live_student_tokenizer
 from stmem.data.cache import FrozenCache, episode_key
 from stmem.data.hierarchy_cache import PAYLOAD_FIELDS, validate_hierarchy_cache
+from stmem.evaluation.selection import PACKET_CANDIDATE_LIMIT, PACKET_MAX_COST
 from stmem.evaluation.utility_router import LiveIndexedArchive, record_columns
 from stmem.inspection.refinement_data import UtilityDataReader, episode_name, stable_seed
 from stmem.inspection.refinement_measurements import _noise, draw_seed
@@ -69,8 +71,8 @@ def fit_protocol(cfg):
         "budget": int(cfg["model"]["budget"]),
         "flow_steps": int(cfg["model"]["flow_steps"]),
         "execute_targets": int(options.get("execute_actions", 8)),
-        "candidate_limit": 8,
-        "packet_max_cost": 8,
+        "candidate_limit": PACKET_CANDIDATE_LIMIT,
+        "packet_max_cost": PACKET_MAX_COST,
         "prefixes": 2,
         "discovery_draws": 4,
         "key_width": 128,
@@ -283,46 +285,70 @@ def _decision_label_rows(policy, data, reader, protocol, episode_index, index, r
         yield query.expand(len(packets), -1), keys, gains
 
 
-@torch.no_grad()
-def collect_labels(policy, data, reader, protocol):
+def _task_labels(policy, data, reader, protocol, task, target, pool):
     label_budget = "fit_labels" in protocol
     rows, references = [], []
+    measured = count = 0
+    for episode_index, index in pool:
+        if label_budget and count == target:
+            break
+        references.append((episode_index, index))
+        decision_rows = list(_decision_label_rows(
+            policy, data, reader, protocol, episode_index, index, target - count if label_budget else None
+        ))
+        measured += bool(decision_rows)
+        count += sum(len(gains) for _, _, gains in decision_rows)
+        rows.extend(decision_rows)
+        if len(references) == 1 or len(references) % 16 == 0:
+            print(json.dumps({"phase": "router_labels", "task": task, "train_states_seen": len(references),
+                              "states_with_candidates": measured, "contexts": len(rows),
+                              "candidate_labels": count}), flush=True)
+    if label_budget and count != target:
+        raise ValueError(f"{task}: exhausted {len(pool)} distinct fitting decisions with {count}/{target} "
+                         "requested matched candidate labels")
+    columns = tuple(torch.cat(chunks).cpu() for chunks in zip(*rows))
+    return {"columns": columns, "references": references, "measured": measured, "count": count,
+            "contexts": len(rows)}
+
+
+@torch.no_grad()
+def collect_labels(policy, data, reader, protocol, *, progress_dir=None, fit_id=None):
+    """Keep the original sampling order; a preempted fit resumes at the first unfinished task."""
+    columns, references = [], []
     labels_by_task = {}
-    measured = total = 0
-    for task, target, pool in _decision_groups(data, protocol):
-        count = 0
-        for episode_index, index in pool:
-            if label_budget and count == target:
-                break
-            references.append((episode_index, index))
-            decision_rows = list(_decision_label_rows(
-                policy, data, reader, protocol, episode_index, index, target - count if label_budget else None
-            ))
-            measured += bool(decision_rows)
-            n = sum(len(gains) for _, _, gains in decision_rows)
-            count += n
-            total += n
-            rows.extend(decision_rows)
-            if len(references) == 1 or len(references) % 16 == 0:
-                print(json.dumps({"phase": "router_labels", "train_states_seen": len(references),
-                                  "states_with_candidates": measured, "contexts": len(rows),
-                                  "candidate_labels": total}), flush=True)
-        if label_budget and count != target:
-            raise ValueError(f"{task}: exhausted {len(pool)} distinct fitting decisions with {count}/{target} "
-                             "requested matched candidate labels")
-        labels_by_task[task] = count
-    if not rows:
+    measured = contexts = 0
+    stop = os.environ.get("STMEM_STOP_FILE") if progress_dir is not None else None
+    for slot, (task, target, pool) in enumerate(_decision_groups(data, protocol)):
+        if stop and Path(stop).is_file():
+            raise InterruptedError("Router labels interrupted at a task boundary")
+        path = progress_dir / f"task_{slot:03d}.pt" if progress_dir is not None else None
+        key = {"fit_id": fit_id, "task": task, "target": target}
+        if path and path.is_file():
+            part = torch.load(path, map_location="cpu", weights_only=False)
+            if part["key"] != key:
+                raise ValueError(f"Mismatched router labels: {path}")
+        else:
+            part = _task_labels(policy, data, reader, protocol, task, target, pool)
+            if path:
+                atomic_save({**part, "key": key}, path, keep_previous=False)
+        if part["columns"]:
+            columns.append(part["columns"])
+        references.extend(part["references"])
+        measured += part["measured"]
+        contexts += part["contexts"]
+        labels_by_task[task] = part["count"]
+    if not columns:
         raise ValueError("Train decision panel contained no feasible packet refinements")
     counts = {
         "fit_decisions_sha256": digest(references),
         "states_drawn": len(references),
         "states_with_candidates": measured,
-        "contexts": len(rows),
-        "candidate_labels": total,
+        "contexts": contexts,
+        "candidate_labels": sum(labels_by_task.values()),
     }
-    if label_budget:
+    if "fit_labels" in protocol:
         counts["candidate_labels_by_task"] = labels_by_task
-    return tuple(torch.cat(values) for values in zip(*rows)), counts
+    return tuple(torch.cat(values) for values in zip(*columns)), counts
 
 
 def fit(table, cfg, identity, output, device):
@@ -400,6 +426,7 @@ def run(config, checkpoint, output, *, device="cuda"):
         "student_sha256": checksum,
         "teacher_sha256": provenance["dependencies"].get("teacher"),
         "student_step": state["step"],
+        "source_sha256": source_revision()["source_sha256"],
         "data_sha256": provenance["data"],
         "protocol": p,
         "feature_spec": feature_spec(cfg["model"]["width"]),
@@ -439,7 +466,9 @@ def run(config, checkpoint, output, *, device="cuda"):
                 raise ValueError("Periodic router cache differs from the frozen student encoder evidence")
             reader = UtilityDataReader(data, cfg, cache.root, hroot)
             stack.callback(reader.close)
-        table, counts = collect_labels(policy, data, reader, p)
+        parts = output / "label_parts"
+        table, counts = collect_labels(policy, data, reader, p, progress_dir=parts,
+                                       fit_id=digest(identity))
     del policy, data
     hashes = fit(table, cfg, identity, output, device)
     receipt = {
@@ -450,6 +479,8 @@ def run(config, checkpoint, output, *, device="cuda"):
         "labels": counts,
     }
     atomic_json(receipt, receipt_path)
+    for path in parts.glob("task_*.pt"):
+        path.unlink()
     return receipt
 
 

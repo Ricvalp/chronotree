@@ -182,6 +182,7 @@ def main():
     p.add_argument("--shard-index", type=int, default=0)
     p.add_argument("--num-shards", type=int, default=1)
     p.add_argument("--budget", type=int)
+    p.add_argument("--random-packets", action="store_true", help="Matched random packet selection without router weights")
     p.add_argument("--selection-family", choices=["tree", "flat"])
     p.add_argument(
         "--execute-actions", type=int,
@@ -222,7 +223,15 @@ def main():
     )
     args.execution_override = None
     router_path = args.router_checkpoint
-    if args.method in ("TREE", "FLAT") and not router_path and not args.selection_family:
+    if args.random_packets:
+        from stmem.evaluation.selection import random_packet_settings
+
+        settings = random_packet_settings(cfg, args.method, args.budget or cfg["model"]["budget"],
+                                          args.execute_actions or cfg["model"]["execute"])
+        if cfg["evaluation"].get("utility_routing", settings) != settings:
+            raise ValueError("Random packet settings differ from requested validation protocol")
+        cfg["evaluation"]["utility_routing"] = settings
+    elif args.method in ("TREE", "FLAT") and not router_path and not args.selection_family:
         router_path = str(run_dir({**cfg, "reader": args.method.lower()}, "router") / "last.pt")
     hashes = {str(checkpoint.resolve()): file_sha256(checkpoint)}
     if router_path:
@@ -241,7 +250,14 @@ def main():
                 raise ValueError("Evaluation utility protocol differs from the frozen router")
             cfg["evaluation"]["utility_routing"] = settings
     if args.execute_actions is not None or cfg["evaluation"].get("utility_routing"):
-        checkpoint_cfg = load_checkpoint(checkpoint)["config"]
+        state = load_checkpoint(checkpoint)
+        if args.random_packets:
+            from stmem.evaluation.selection import validate_selection_protocol
+
+            validate_selection_protocol(args.method, args.selection_family, router_path,
+                                        checkpoint_stage=state["stage"], split=args.split, random_packets=True)
+        checkpoint_cfg = state["config"]
+        del state
         cfg, args.execution_override = evaluation_execution_config(
             checkpoint_cfg, cfg, execute_actions=args.execute_actions, split=args.split,
         )
@@ -394,6 +410,7 @@ def _evaluate(cfg, args, checkpoint, router_path, output, planned, hashes, exist
         router=router,
         router_hash=file_sha256(router_path) if router_path else "",
         selection_family=args.selection_family,
+        random_packets=args.random_packets,
         intervention=args.intervention,
     )
     load_seconds = time.perf_counter() - started

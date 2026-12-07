@@ -122,9 +122,6 @@ def train_policy(
     log_every=None,
     progress_every_seconds=None,
     attention_every=None,
-    rollout_routers=False,
-    router_fit_states=None,
-    router_fit_labels=None,
     scratch_no_recompute=False,
     checkpoint_every=None,
     prefetch_factor=None,
@@ -132,15 +129,6 @@ def train_policy(
     continue_to_step=None,
 ):
     validate_config(cfg)
-    if rollout_routers and (stage != "compact" or not cfg["training"].get("periodic_rollouts", {}).get("enabled")):
-        raise ValueError("--rollout-routers requires a compact student with periodic rollouts enabled")
-    if router_fit_states is not None and (not rollout_routers or type(router_fit_states) is not int or router_fit_states < 1):
-        raise ValueError("--router-fit-states requires --rollout-routers and a positive decision count")
-    if router_fit_labels is not None:
-        if not rollout_routers or type(router_fit_labels) is not int or router_fit_labels < 1:
-            raise ValueError("--router-fit-labels requires --rollout-routers and a positive candidate-label count")
-        if router_fit_states is not None:
-            raise ValueError("Choose either --router-fit-labels or --router-fit-states")
     if scratch_no_recompute and (stage != "compact" or cfg["training"].get("student_initialization") != "scratch"):
         raise ValueError("--scratch-no-recompute applies only to compact training from scratch")
     if "tree_refinement_candidates" in cfg["training"]:
@@ -196,10 +184,8 @@ def train_policy(
             "fork_checkpoint": str(fork_from) if fork_from else None,
             "fork_sha256": fork_sha256,
             "logging": logging,
-            "rollout_routers": rollout_routers or cfg["training"].get("periodic_rollouts", {}).get("router_evaluation", False),
+            "rollout_selection": "random_packet" if cfg["training"].get("periodic_rollouts", {}).get("enabled") else None,
             "scratch_no_recompute": scratch_no_recompute,
-            "router_fit_states": router_fit_states,
-            "router_fit_labels": router_fit_labels,
             "checkpointing": checkpointing,
             "loader": loader_settings,
             "train_until_stopped": train_until_stopped,
@@ -220,9 +206,6 @@ def train_policy(
                     stop_file=stop_file,
                     tracker=tracker,
                     logging=logging,
-                    rollout_routers=rollout_routers,
-                    router_fit_states=router_fit_states,
-                    router_fit_labels=router_fit_labels,
                     scratch_no_recompute=scratch_no_recompute,
                     checkpointing=checkpointing,
                     loader_settings=loader_settings,
@@ -246,9 +229,6 @@ def _train_policy(
     stop_file=None,
     tracker,
     logging,
-    rollout_routers=False,
-    router_fit_states=None,
-    router_fit_labels=None,
     scratch_no_recompute=False,
     checkpointing,
     loader_settings,
@@ -497,20 +477,7 @@ def _train_policy(
         from stmem.training.periodic_rollouts import PeriodicRollouts
 
         family = next(iter(cfg["training"]["context_mix"]))
-        rollout_cfg = cfg
-        if rollout_routers or rollout_settings.get("router_evaluation"):
-            panel = {**rollout_settings, "router_evaluation": True}
-            if router_fit_states is not None:
-                panel.pop("router_fit_labels", None)
-                panel["router_fit_states"] = router_fit_states
-            elif router_fit_labels is not None:
-                panel.pop("router_fit_states", None)
-                panel["router_fit_labels"] = router_fit_labels
-            elif "router_fit_states" not in panel and "router_fit_labels" not in panel:
-                from stmem.training.periodic_router_fit import DEFAULT_FIT_LABELS
-                panel["router_fit_labels"] = DEFAULT_FIT_LABELS
-            rollout_cfg = {**cfg, "training": {**cfg["training"], "periodic_rollouts": panel}}
-        rollouts = PeriodicRollouts(rollout_cfg, directory, tracker, family=family)
+        rollouts = PeriodicRollouts(cfg, directory, tracker, family=family)
         resources.callback(rollouts.close)
         if resume and start and start % rollouts.every_steps == 0:
             rollouts.maybe_start(start, resume)
@@ -1052,11 +1019,6 @@ def _train_policy(
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True)
-    parser.add_argument("--rollout-routers", action="store_true",
-                        help="Run the matched random/5k/10k-router protocol for periodic student validation")
-    fit_budget = parser.add_mutually_exclusive_group()
-    fit_budget.add_argument("--router-fit-states", type=int, help="Fitting demonstration decisions per router panel")
-    fit_budget.add_argument("--router-fit-labels", type=int, help="Exact candidate labels per router panel")
     parser.add_argument("--scratch-no-recompute", action="store_true",
                         help="Keep scratch encoder activations for backward to avoid recomputation")
     parser.add_argument("--stage", choices=["teacher", "compact", "router", "perceiver"])
@@ -1117,9 +1079,8 @@ def main():
     if stage == "router":
         from stmem.training.routers import train_router
 
-        if (args.rollout_routers or args.router_fit_states is not None
-                or args.router_fit_labels is not None or args.scratch_no_recompute):
-            parser.error("Specialist monitoring and encoder-recompute options are for compact policy training")
+        if args.scratch_no_recompute:
+            parser.error("--scratch-no-recompute applies only to compact training from scratch")
 
         if args.progress_every_seconds is not None:
             parser.error("--progress-every-seconds applies to teacher, compact and perceiver training")
@@ -1141,9 +1102,6 @@ def main():
             log_every=args.log_every,
             progress_every_seconds=args.progress_every_seconds,
             attention_every=args.attention_every,
-            rollout_routers=args.rollout_routers,
-            router_fit_states=args.router_fit_states,
-            router_fit_labels=args.router_fit_labels,
             scratch_no_recompute=args.scratch_no_recompute,
             checkpoint_every=args.checkpoint_every,
             prefetch_factor=args.prefetch_factor,
