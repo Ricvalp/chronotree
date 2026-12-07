@@ -97,6 +97,7 @@ class RunTracker:
         self._history_step = 0
         self._journal = None
         self._summary = {}
+        self._defined_rollout_metrics = set()
         self._log_calls = 0
         self._log_seconds = 0.0
 
@@ -201,14 +202,6 @@ class RunTracker:
                 )
                 self.run.define_metric("progress/step", hidden=self.job_type == "evaluation")
                 self.run.define_metric("*", step_metric="progress/step", step_sync=False)
-                panel = self.cfg.get("training", {}).get("periodic_rollouts", {})
-                if panel.get("enabled") and (self.job_type in ("teacher", "compact") or panel.get("router_evaluation")):
-                    self.run.define_metric("rollout/checkpoint_step", hidden=True)
-                    for key in ("macro_success", "success_rate", "timeouts", "episodes", "failed"):
-                        self.run.define_metric(f"rollout/{key}", step_metric="rollout/checkpoint_step", step_sync=False)
-                        for arm in ("random_packet", "router_5k", "router_10k"):
-                            self.run.define_metric(f"rollout/{arm}_{key}", step_metric="rollout/checkpoint_step",
-                                                   step_sync=False, hidden=key in ("timeouts", "episodes", "failed"))
                 if self.job_type in ("teacher", "compact"):
                     # Keep the automatic dashboard compact. Full group baselines
                     # and metrics remain logged and available for custom panels.
@@ -277,6 +270,19 @@ class RunTracker:
 
     def _publish(self, values, journal, step):
         row = dict(values)
+        axis = "rollout/checkpoint_step"
+        if axis in row:
+            # A serial evaluation may take thousands of optimizer updates.
+            # Define just the outcomes actually emitted by this protocol,
+            # paired with the evaluated snapshot in this same history row.
+            if axis not in self._defined_rollout_metrics:
+                self.run.define_metric(axis, hidden=True, overwrite=True)
+                self._defined_rollout_metrics.add(axis)
+            for key in row.keys() - self._defined_rollout_metrics:
+                if key.startswith("rollout/"):
+                    self.run.define_metric(key, step_metric=axis, step_sync=False, overwrite=True,
+                                           hidden=key.endswith(("episodes", "timeouts", "failed")))
+                    self._defined_rollout_metrics.add(key)
         row["progress/step"] = int(step) if step is not None else self._history_step
         row["tracking/attempt"] = self.identity["attempt"]
         # Reserve before publishing; network/disk work continues in W&B's service.
@@ -372,6 +378,11 @@ class RunTracker:
         if not self.enabled or self._closed:
             return
         plain = _plain(values)
+        for key in plain.keys() - self._defined_rollout_metrics:
+            if key.startswith("rollout/") and key.endswith(("best_macro_success", "best_checkpoint_step")):
+                # These are summary-table values, with no corresponding history series.
+                self.run.define_metric(key, hidden=True, overwrite=True)
+                self._defined_rollout_metrics.add(key)
         self._summary.update(plain)
         self.run.summary.update(plain)
 

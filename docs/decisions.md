@@ -2123,3 +2123,11 @@ checkpoints, causal contexts, candidate/noise identities and output paths stay
 the same. Completed state files are reused. This bounded recovery avoids a
 source compatibility exception merely to repair orchestration; future studies
 use the corrected shared-lock implementation directly.
+
+## A2A attention and rollout telemetry, December 7
+
+The step-10 attention probe on a trainable tokenizer reads per-point CLIP descriptors on a background thread. We allocate its pinned CPU staging buffers outside inference mode so the thread can write padded frames. A real VideoUnmask CUDA check exercised both reader families at two successive probe intervals. The source migration pins the original and fixed revisions and matches the teacher and training configuration before resuming.
+
+Closed-loop success is indexed by the student checkpoint. Episode completion during a phase is indexed by the current training step. Keeping these as separate metrics preserves the meaning of the matched 200-episode scores while making a long-running evaluation visible. The first TREE cycle took about 15 hours 36 minutes. [Measured results and recovery commands](single_reader_students.md#reading-the-wb-charts)
+
+The periodic router fit now targets 16,000 labeled candidate refinements per student snapshot. With the 16 benchmark tasks this gives 1,000 labels per task, drawn only from fitting episodes. TREE and FLAT share the ordered decisions, draw seeds and number of candidates per prefix stratum at a matched history budget. The sampler fills each quota before training and reports an error if it exhausts a fitting pool. Selection never uses the measured gains. The router trains for the same 10,000 optimizer updates, with the 5,000-update checkpoint taken along that trajectory. The new evaluation results and best pairs have their own directory and retain the original one-evaluator concurrency limit.

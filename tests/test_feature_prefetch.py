@@ -247,6 +247,17 @@ def test_cuda_reuses_pinned_slots_without_overwriting_gpu_outputs(tmp_path, monk
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires actual CUDA device")
+def test_inference_prefetch_pads_descriptor_rows_on_producer_thread(tmp_path):
+    rows, _ = rows_on_disk(tmp_path, count=3, points=7)
+    groups = [[row, None] for row in rows]
+    with torch.inference_mode():
+        expected = [load_feature_rows(group, point_count=9) for group in groups]
+        with DescriptorPrefetch(groups, point_count=9, device="cuda", depth=1) as prefetch:
+            outputs = [chunk.cpu() for chunk in prefetch]
+    torch.testing.assert_close(outputs, expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires actual CUDA device")
 @pytest.mark.parametrize("checkpoint", [False, True])
 def test_cuda_packed_output_and_gradient_parity(tmp_path, monkeypatch, checkpoint):
     cfg, packed = policy_inputs_on_disk(tmp_path, checkpoint)

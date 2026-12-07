@@ -66,7 +66,7 @@ Every ten optimizer updates the target-free attention probe uses fixed demonstra
 
 Every 2,000 optimizer updates, rank zero can snapshot one student and launch the following sequence on its first GPU. Both training ranks continue. A busy sequence causes the new boundary to be skipped, with no backlog. The default cycle runs 600 validation episodes in total.
 
-1. With the snapshot frozen, sample 256 deterministic training decision positions, collect up to two partial histories per decision and compare up to eight equal-cost candidate packets. A label measures the reduction in the student's masked expert flow-matching error after the packet, averaged over four shared noise and time draws. Students with a trainable tokenizer compute these representations with the snapshot's own encoder. Students with a frozen tokenizer reuse the accepted teacher's encodings. Each snapshot gets new labels and a freshly initialized regression router fitted for 10,000 updates. The number of valid candidates depends on the available history.
+1. With the snapshot frozen, generate exactly 16,000 labeled candidate refinements, 1,000 per task. The sampler visits distinct fitting decisions in a fixed random order, testing up to two partial histories and eight equal-cost alternatives per history. At a given history budget, TREE and FLAT use the same decisions and a matched number of candidate labels from each prefix stratum. A label is the reduction in the student's masked expert flow-matching loss after adding the packet, averaged over four shared noise and time draws. Zero and negative gains count. A trainable tokenizer computes representations with the snapshot's own encoder. A frozen tokenizer reuses the teacher's cached encodings. The 5k and 10k endpoints come from one router fitted on the same labels.
 2. Run the random-packet control, then the 5,000-update router, then the 10,000-update router. All three use the same student, its configured history cap (128 or 512), proposal and execution rules, simulation seed and official validation roster. The default 200 episodes allocate 13 to each of the first eight configured tasks and 12 to each of the others. Each replan executes eight of the sixteen predicted targets. No videos are saved. The earlier random-frontier validation used a different proposal rule.
 3. In the training run's W&B dashboard, compare `rollout/random_packet_success_rate`, `rollout/router_5k_success_rate` and `rollout/router_10k_success_rate` against `rollout/checkpoint_step`. Values are fractions of episodes. The corresponding `*_macro_success` curves give tasks equal weight. Best-checkpoint selection uses macro success on a complete, error-free arm. A failed arm has its own receipt. A matched comparison requires all three results.
 
@@ -76,15 +76,63 @@ Each original arm writes under `runs/<campaign>_<arm>/seed0/compact/`. The six n
 |---|---|
 | `last.pt`, `step_00010000.pt`, … | Resumable weights and numbered snapshots every 10k |
 | `best_loss.pt` | Lowest global training minibatch flow loss |
-| `best_random_packet.pt` | Best random-packet student |
-| `best_router_5k.json`, `best_router_10k.json` | Each names both the router and the matching student checkpoint |
-| `router_rollouts/protocol.json`, `router_rollouts/step_*/result.json` | Fixed roster, per-step outcomes and skipped/failed receipts |
-| `router_rollouts/step_*/evaluation.log` | Label generation, fitting and simulation output |
+| `router_rollouts/labels_16000/best_random_packet.pt` | Best random-packet student for the 16k-label comparison |
+| `router_rollouts/labels_16000/best_router_5k.json`, `best_router_10k.json` in the same directory | Each names the router and student checkpoint, relative to the receipt directory |
+| `router_rollouts/labels_16000/protocol.json`, `step_*/result.json` under the same directory | Fixed roster, per-step outcomes and skipped/failed receipts |
+| `router_rollouts/labels_16000/step_*/evaluation.log` | Label generation, fitting and simulation output |
 | `rollouts/`, `best_rollout.pt` | Earlier random-frontier panels and their selected student, for runs started before the router protocol |
 
 Temporary router endpoints are available while their panel is in flight. Once collected, the best pair for each endpoint survives until superseded. Selecting a best checkpoint on this roster makes its score a validation selection result.
 
-The periodic fit uses 256 decisions to limit relabeling time, especially when the scratch tokenizer changes. Choose `--router-fit-states 16000` before the first panel to use the size of the earlier large router experiment. Keep that count fixed for the campaign. The standalone command accepts the same option and separates results for different fitting-set sizes.
+The launcher and standalone command default to `--router-fit-labels 16000`. W&B records `rollout/fit_candidate_labels` at fit completion and `rollout/fit_labels_requested` with the scores. Each fit's `routers/fit.json` includes the number of decisions visited and candidate labels per task. The earlier `--router-fit-states 256` protocol gave up to 4,096 labels. Its existing panels remain under `router_rollouts/step_*` with best receipts in the training directory. Switching protocols starts a new evaluation series on disk. A stopped, partly completed panel from the old protocol stays in its original directory. Active allocations continue using their launch-time settings.
+
+### Reading the W&B charts
+
+Use the three phase-specific success series listed above and set their x-axis to `rollout/checkpoint_step`. For example, the first `a2a_01` panel scored the step-2,000 student. Its random, 5k-router and 10k-router results arrived at training steps 40,552, 74,772 and 111,599. The 600 episodes and router fit took about 15 hours 36 minutes. Each series therefore has one measurement for that student. The next panel started at step 112,000. [a2a_01 run](https://wandb.ai/ricvalp/chronotree/runs/c4f182317319d33d)
+
+Use `progress/step` for attention, training and the new `rollout_progress/random_packet_percent`, `rollout_progress/router_5k_percent` and `rollout_progress/router_10k_percent` series. These percentages count completed episodes out of 200 per phase. The trainer checks the active phase's summary at most once per minute and publishes changes plus the final count. Each success score is published after the complete phase passes validation. A rollout best score is available in the run summary. The older `rollout/success_rate` curve belongs to the single random-frontier protocol. Previously saved W&B panels can still reference those older metrics.
+
+Existing trainers pick up the progress series on their next launch. To see the current phase and episode counts directly on the HPC, run this in the main checkout:
+
+```bash
+.venv/bin/python - <<'PY'
+import json
+from pathlib import Path
+
+for name in ("a2a_01", "a2a_02"):
+    root = Path("runs") / name / "seed0/compact/router_rollouts"
+    if (root / "labels_16000/protocol.json").exists():
+        root = root / "labels_16000"
+    try:
+        panel = json.loads((root / "pending.json").read_text())
+    except FileNotFoundError:
+        print(name, "between panels")
+        continue
+    step, phase = panel["step"], panel["phase"]
+    summary = root / f"step_{step:08d}" / phase / "summary.json"
+    counts = json.loads(summary.read_text())["overall"] if summary.exists() else {}
+    print(name, step, phase, f"{counts['completed']}/{counts['planned']}" if counts else "")
+PY
+```
+
+### Recovering the failed December 6 allocations
+
+The four trainable-tokenizer arms stopped after logging step 10. Job 90413's traceback identifies a write to an inference tensor during the first attention probe. The CUDA descriptor reader now allocates its reusable pinned buffers as ordinary tensors before its background thread fills the padded rows. A local GPU check using real VideoUnmask observations and teacher weights exercised the TREE-128 and FLAT-512 attention probes at steps 10 and 20.
+
+After pushing the fix to `master`, run this once on the HPC to retry the four arms from their own checkpoints. The separate checkout lets the two active trainers keep spawning evaluators with their original code.
+
+```bash
+cd /hpc/home/phi/rvalperga/chronotree
+git fetch origin
+fix="${PWD}_a2a_labels16k"
+git worktree add --detach "$fix" origin/master
+
+PYTHONPATH="$fix/src:$fix" .venv/bin/python "$fix/hpc/reader_students.py" \
+  --site "$PWD/hpc/site_b200_4gpu.env" --h200-site "$PWD/hpc/site_h200_2gpu.env" \
+  --code-root "$fix" --arms a2a_03 a2a_04 a2a_05 a2a_06 --router-fit-labels 16000 --resume --submit
+```
+
+Repeat only the Python command for subsequent retries, with `fix` set to the same checkout path. Use `--a2a` in place of `--arms ...` to apply the new default to all eligible allocations on resume. The launcher skips active and complete arms. Logs, checkpoints and W&B identities continue under their original names. For an already finished arm, use the standalone command below.
 
 ## Updating the 200k runs
 
@@ -105,7 +153,56 @@ sbatch --job-name=student-router-panel --partition=aiq --gres=gpu:b200:1 \
   --wrap='.venv/bin/python scripts/evaluate_student_routers.py --checkpoint runs/reader_students_140k_clip_200k_tree_effect/seed0/compact/step_00200000.pt'
 ```
 
-The standalone results and separate W&B evaluation identity are under `checkpoint_evaluations/step_<step>_<sha-prefix>/` beside the checkpoint. An existing complete result for that exact file is reused.
+The standalone 16k results and separate W&B evaluation identity are under `checkpoint_evaluations/step_<step>_<sha-prefix>_labels16000/` beside the checkpoint. An existing complete result for that exact file and fitting protocol is reused.
+
+## What took five hours in the step-2,000 TREE evaluation
+
+The December 7 random-packet phase took 324.9 minutes for 200 episodes on four workers sharing one training B200. They accumulated 1,153.4 worker-minutes inside episodes. History selection accounted for 305.2 worker-minutes, observation updates for 225.8, episode startup for 84.5 and flow decoding for 4.1. Component timers cover selected regions of the program and are not an exhaustive partition of elapsed time.
+
+A previous random-packet TREE evaluation took 20m18s for 160 episodes on four dedicated B200s with 16 workers. Normalized per episode, selection went from 18.7 to 91.6 seconds, observation updates from 34.1 to 67.7 seconds, and action decoding from 0.74 to 1.23 seconds. Both evaluated eight executed actions and eight flow steps. The earlier history budget was 128 and its timeout count was 39/160, compared to 512 and 78/200 in December. These runs differ in student, episode lengths, resources and history budget. To isolate contention, compare the same frozen checkpoint and episode IDs with four workers on one B200, once with training active and once with the GPU dedicated to evaluation. [Dedicated 160-episode run](https://wandb.ai/ricvalp/chronotree-routers/runs/4c2b216dd008b79f), [shared-GPU run](https://wandb.ai/ricvalp/chronotree/runs/c4f182317319d33d)
+
+For a short timing comparison, the following replays validation episode 0 of each of the 16 tasks on a dedicated B200. Run it from the HPC checkout used for the original evaluation, while the named step-2,000 pair is still retained. The hard links pin those exact files before waiting for a GPU.
+
+```bash
+(
+set -e
+cd /hpc/home/phi/rvalperga/chronotree
+p=runs/a2a_01/seed0/compact/router_rollouts/step_00002000
+timing=$(mktemp -d "$PWD/runs/a2a_01_timing_XXXXXX")
+ln "$p/best_router_5k/student.pt" "$timing/student.pt"
+ln "$p/best_router_5k/router.pt" "$timing/router.pt"
+.venv/bin/python - "$p/config.json" "$timing/config.json" <<'PY'
+import json, sys
+from pathlib import Path
+cfg = json.loads(Path(sys.argv[1]).read_text())
+cfg["evaluation"].update(episode_count=1, validation_episode_total=len(cfg["data"]["tasks"]))
+Path(sys.argv[2]).write_text(json.dumps(cfg))
+PY
+srun --partition=aiq --gres=gpu:b200:1 --nodes=1 --ntasks=1 \
+  --cpus-per-task=64 --cpu-bind=cores --mem=192G --time=02:00:00 \
+  .venv/bin/python -u -m stmem.evaluation.parallel \
+  --config "$timing/config.json" --checkpoint "$timing/student.pt" \
+  --router-checkpoint "$timing/router.pt" --packet-selection random \
+  --output "$timing/evaluation" --method TREE --split val --episode-count 1 \
+  --num-gpus 1 --workers-per-gpu 4 --threads-per-worker 1 \
+  --execute-actions 8 --budget 512 --video-cap 0
+)
+```
+
+Compare the same 16 task/episode pairs in the two runs, using seconds per decision for history selection and the number of primitive commands to check episode length. The shorter panel assigns episodes to workers differently. Its total elapsed time also includes a larger fraction of worker startup.
+
+### Inspect selection and timeouts on completed rollouts
+
+The following command reads the episode traces on the login node. It shows mean time per replan for building the history index and preparing inputs, constructing candidate packets, and scoring candidates. It also groups timings by the number of historical leaves and counts observed successes that would finish after each proposed command cap.
+
+```bash
+p=runs/a2a_01/seed0/compact/router_rollouts/step_00002000
+python3 scripts/inspect_rollout_timing.py "$p"/{random_packet,router_5k,router_10k} --caps 800 1000 1200
+```
+
+In the earlier 128-token random TREE panel, preparing the index and inputs used 460 ms of the 576 ms average selection time. Preparing proposals used another 112 ms. If index preparation also dominates at 512 tokens, the first optimization to test is retaining the indexed contents of completed history blocks across replans and rebuilding the evolving prefix. Verify identical selected node IDs and coverage at fixed seeds.
+
+There are two limits. The benchmark requests 1,300 native control steps (about 65 simulated seconds at 20 Hz). RoboMME accounts for internal steps, so the archived TREE horizon timeouts contain 1,301 issued commands. Separately, a wall-clock watchdog interrupts an episode after 1,800 real seconds. None of the 960 episodes from the six archived 160-episode conditions hit that watchdog. A retrospective cap at command 1,200 would have preserved all 153 successes in those records and removed 5.38% of commands. At command 1,000 it would have removed 16.49% and cut off a genuine PatternLock success at command 1,168. These estimates concern recorded commands on the same validation seeds. They do not predict proportional wall-time savings.
 
 ## B200 timing check, December 6
 
@@ -129,4 +226,4 @@ The six-run launcher test checks each Slurm script, including its GPU model, wal
 
 The frozen arms read selected records from the existing hierarchy. FLAT limits candidate ranking to the top feasible budget, and repeated accesses reuse the episode index. Best-of-four reads the union of candidate nodes once. The scratch arm reads complete prepared sensor arrays in bulk and uses differentiable reductions for the chosen regions. Snapshot promotion uses hard links on supporting filesystems to avoid serializing identical weights multiple times.
 
-With prepared centers, worker processes now plan the scratch TREE cut directly from the CPU geometry before encoding. The differentiable reductions still run on the GPU. Synthetic CPU tests check exact cut, metadata and gradient agreement against the former encoded-geometry path and cover the serial panel, retention and recovery behavior. A bounded real-data check on VideoUnmask used 109 historical frames and 3,488 causal leaves with a local student descended from the 140k teacher. The two candidate packets had finite gains of opposite sign. End-to-end B200 throughput and the duration of a full 600-episode cycle need measurement on the cluster.
+With prepared centers, worker processes now plan the scratch TREE cut directly from the CPU geometry before encoding. The differentiable reductions still run on the GPU. Synthetic CPU tests check exact cut, metadata and gradient agreement against the former encoded-geometry path and cover the serial panel, retention and recovery behavior. A bounded real-data check on VideoUnmask used 109 historical frames and 3,488 causal leaves with a local student descended from the 140k teacher. The two candidate packets had finite gains of opposite sign.

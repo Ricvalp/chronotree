@@ -35,6 +35,8 @@ def test_four_independent_allocations_and_scratch_only_retry(launcher, monkeypat
         assert "--nproc-per-node=2" in script.read_text()
         assert "--exclusive" not in script.read_text()
         assert "--rollout-routers" in script.read_text()
+        assert "--router-fit-labels 16000" in script.read_text()
+        assert "--router-fit-states" not in script.read_text()
         assert "--attention-every 10" in script.read_text()
         cfg = yaml.safe_load(Path(plan["config"]).read_text())
         training = cfg["training"]
@@ -74,9 +76,11 @@ def test_scratch_b512_has_its_own_run_and_uses_512_for_router_fit_and_validation
     assert cfg["training"]["student_initialization"] == "scratch"
     assert cfg["training"]["context_mix"] == {"tree": 1.0}
     assert cfg["model"]["budgets"] == [512] and cfg["model"]["budget"] == 512
+    cfg["training"]["periodic_rollouts"]["router_fit_labels"] = plan["router_fit_labels"]
     manager = PeriodicRollouts(cfg, plan["output"], None, family="tree")
     protocol = json.loads((manager.root / "protocol.json").read_text())
     assert protocol["router_fit"]["budget"] == protocol["budget"] == 512
+    assert protocol["router_fit"]["fit_labels"] == 16000
     manager.pending = 2000
     for manager.phase in ("random_packet", "router_5k", "router_10k"):
         command = manager._command()
@@ -175,6 +179,111 @@ def test_upgrade_preserves_original_checkpoint_config_and_active_jobs(launcher, 
     receipt.write_text(json.dumps({"job_id": "123", "signature": "another-source-or-teacher"}))
     with pytest.raises(SystemExit):
         reader_students.main(upgrade)
+
+
+@pytest.mark.parametrize("old_source", ["_A2A_ORIGINAL_SOURCE", "_A2A_DIAGNOSTICS_SOURCE"])
+def test_a2a_recovery_in_isolated_checkout_keeps_original_run(launcher, monkeypatch, tmp_path, capsys, old_source):  # noqa: F811
+    args = ["--site", str(launcher.site), "--cache-name", "memory_fv_seed0", "--arms", "a2a_04"]
+    monkeypatch.setattr(reader_students, "active_user_job_ids", set)
+    original_hash = reader_students.source_hash(launcher.repo)
+    monkeypatch.setattr(reader_students, old_source, original_hash)
+    monkeypatch.setattr(reader_students.subprocess, "check_output", lambda *_a, **_kw: "701")
+    reader_students.main([*args, "--submit"])
+    root = launcher.repo / "hpc/generated/a2a_04"
+    first = json.loads((root / "plan.json").read_text())
+    assert "code_root" not in first
+    reader_students.ready_plan(first["startup_plan"])
+    checkpoint = Path(first["output"]) / "last.pt"
+    checkpoint.parent.mkdir(parents=True)
+    checkpoint.write_bytes(b"synthetic resumable checkpoint")
+
+    fixed = tmp_path / "isolated recovery"
+    for relative in ("src/stmem/train.py", "hpc/reader_students.py", "hpc/run_job.sh"):
+        path = fixed / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("# synthetic reviewed fix\n")
+    fixed_hash = reader_students.source_hash(fixed)
+    monkeypatch.setattr(reader_students, "_A2A_FIXED_SOURCE", fixed_hash)
+    retry = [*args, "--resume", "--code-root", str(fixed)]
+    with pytest.raises(SystemExit):
+        reader_students.main([*retry, "--steps", "12000"])
+    # Even a consistently re-sealed teacher is a different experiment.
+    originals = {p: p.read_bytes() for p in (launcher.teacher, launcher.selection, launcher.cache_plan)}
+    launcher.teacher.write_bytes(b"new selected teacher fixture")
+    new_sha = reader_students.sha256(launcher.teacher)
+    selection = json.loads(originals[launcher.selection])
+    launcher.selection.write_text(json.dumps({**selection, "sha256": new_sha}))
+    teacher_plan = json.loads(originals[launcher.cache_plan])
+    launcher.cache_plan.write_text(json.dumps({
+        **teacher_plan, "checkpoint_sha256": new_sha, "selection_sha256": reader_students.sha256(launcher.selection),
+    }))
+    with pytest.raises(SystemExit):
+        reader_students.main(retry)
+    assert "no matching reviewed resume migration" in capsys.readouterr().err
+    for path, contents in originals.items():
+        path.write_bytes(contents)
+    changed = fixed / "src/stmem/train.py"
+    changed.write_text("# unreviewed variation\n")
+    with pytest.raises(SystemExit):
+        reader_students.main(retry)
+    changed.write_text("# synthetic reviewed fix\n")
+    # A previous allocation can fail during initialization before saving any update.
+    checkpoint.unlink()
+    reader_students.main(retry)
+    assert json.loads((root / "plan.json").read_text())["resume"] is None
+    metrics = checkpoint.parent / "metrics.jsonl"
+    metrics.write_text('{"step": 1}\n')
+    with pytest.raises(SystemExit):
+        reader_students.main(retry)
+    assert "training artifacts exist" in capsys.readouterr().err
+    checkpoint.write_bytes(b"synthetic resumable checkpoint")
+    monkeypatch.setattr(reader_students.subprocess, "check_output", lambda *_a, **_kw: "702")
+    reader_students.main([*retry, "--submit"])
+    plan = json.loads((root / "plan.json").read_text())
+    assert plan["previous_source_sha256"] == original_hash and plan["source_sha256"] == fixed_hash
+    assert plan["resume"] == str(checkpoint) and plan["code_root"] == str(fixed)
+    for key in ("repo", "output", "teacher", "teacher_sha256", "config", "config_sha256", "logs"):
+        assert plan[key] == first[key]
+    script = Path(plan["script"]).read_text()
+    assert f"#SBATCH --chdir='{fixed}'" in script and f"PYTHONPATH='{fixed}/src'" in script
+    assert "--resume" in script and json.loads((root / "submitted.json").read_text())["previous_job_id"] == "701"
+    reader_students.ready_plan(plan["startup_plan"])
+    changed.write_text("# changed during queueing\n")
+    with pytest.raises(ValueError, match="source changed"):
+        reader_students.ready_plan(plan["startup_plan"])
+
+
+def test_launch_keeps_fixed_state_and_label_rollout_protocols_separate(launcher):  # noqa: F811
+    args = ["--site", str(launcher.site), "--cache-name", "memory_fv_seed0", "--arms", "a2a_04"]
+    reader_students.main([*args, "--router-fit-states", "256"])
+    generated = launcher.repo / "hpc/generated/a2a_04"
+    first = json.loads((generated / "plan.json").read_text())
+    cfg_path = Path(first["config"])
+    original_config = cfg_path.read_bytes()
+    script = Path(first["script"])
+    assert "--router-fit-states 256" in script.read_text() and "--router-fit-labels" not in script.read_text()
+    output = Path(first["output"])
+    legacy = reader_students.router_rollout_root(output)
+    legacy.mkdir(parents=True)
+    prior = legacy / "protocol.json"
+    prior.write_text(json.dumps({"router_fit": {"fit_states": 256}}))
+    with pytest.raises(SystemExit):
+        reader_students.main([*args, "--router-fit-states", "128"])
+    with pytest.raises(SystemExit):
+        reader_students.main([*args, "--router-fit-labels", "16000", "--router-fit-states", "256"])
+    reader_students.main([*args, "--resume"])
+    plan = json.loads((generated / "plan.json").read_text())
+    assert plan["router_fit_labels"] == 16000 and "router_fit_states" not in plan
+    assert "--router-fit-labels 16000" in script.read_text() and "--router-fit-states" not in script.read_text()
+    assert prior.read_text() == json.dumps({"router_fit": {"fit_states": 256}})
+    assert first["config_sha256"] == plan["config_sha256"] and cfg_path.read_bytes() == original_config
+    tagged = reader_students.router_rollout_root(output, 16000)
+    tagged.mkdir(parents=True)
+    (tagged / "protocol.json").write_text(json.dumps({"router_fit": {"fit_labels": 200}}))
+    with pytest.raises(SystemExit):
+        reader_students.main([*args, "--resume"])
+    reader_students.main([*args, "--resume", "--router-fit-labels", "300"])
+    assert "--router-fit-labels 300" in script.read_text()
 
 
 def test_best_loss_tracks_optimizer_updates_across_resume(cpu_training, cache_input, tmp_path):  # noqa: F811

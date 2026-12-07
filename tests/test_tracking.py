@@ -129,6 +129,32 @@ def test_resume_keeps_id_and_monotonic_history_with_rewound_optimizer(fake_wandb
     assert json.loads((directory / "tracking.json").read_text())["status"] == "completed"
 
 
+@pytest.mark.parametrize("scope", ["rollout/", "rollout/random_packet_", "rollout/router_5k_", "rollout/router_10k_"])
+def test_rollout_definitions_only_for_emitted_metrics_and_correct_snapshot_axis(fake_wandb, tmp_path, scope):
+    cfg = config(tmp_path)
+    cfg["training"] = {"periodic_rollouts": {"enabled": True, "router_evaluation": scope != "rollout/"}}
+    axis, success, best = "rollout/checkpoint_step", scope + "success_rate", scope + "best_macro_success"
+    with RunTracker(cfg, tmp_path / "run", job_type="compact") as tracker:
+        run = fake_wandb[0]
+        assert not any(args[0].startswith("rollout/") for args, _ in run.metrics)
+        tracker.log({"rollout/skipped_busy": 1}, step=4000)
+        tracker.log({"rollout_progress/episodes_completed": 17}, step=5000)
+        tracker.summary({best: .25})
+        tracker.log({axis: 2000, success: .25, scope + "episodes": 200}, step=6001)
+        tracker.summary({best: .25})
+        tracker.log({axis: 8000, success: .24, scope + "episodes": 200}, step=12123)
+        metrics = {args[0]: options for args, options in run.metrics if args[0].startswith("rollout/")}
+        assert set(metrics) == {axis, success, scope + "episodes", best}
+        assert sum(args[0].startswith("rollout/") for args, _ in run.metrics) == len(metrics)
+        assert metrics[axis]["hidden"] and metrics[best]["hidden"] and metrics[scope + "episodes"]["hidden"]
+        assert metrics[success]["step_metric"] == axis and not metrics[success]["step_sync"]
+        assert not metrics[success]["hidden"]
+        assert run.summary[best] == .25 and all(best not in row for row, *_ in run.history)
+        assert [(row[axis], row["progress/step"], row[success]) for row, *_ in run.history if success in row] == [
+            (2000, 6001, .25), (8000, 12123, .24),
+        ]
+
+
 def test_online_environment_failure_finalization_and_identity_guard(fake_wandb, monkeypatch, tmp_path):
     monkeypatch.setenv("WANDB_MODE", "online")
     monkeypatch.setenv("WANDB_PROJECT", "research")

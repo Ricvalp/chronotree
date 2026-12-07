@@ -162,9 +162,12 @@ class DescriptorPrefetch:
         if self.device.type == "cuda":
             self._stream = torch.cuda.Stream(device=self.device)
             shape = (max(map(len, self.groups)), self.point_count, FEATURE_DIM)
-            self._buffers = [
-                torch.empty(shape, dtype=torch.float16, pin_memory=True) for _ in range(self._capacity)
-            ]
+            # The producer thread fills these slots even when an inference-mode
+            # caller created the pipeline. Its padding writes need ordinary tensors.
+            with torch.inference_mode(False):
+                self._buffers = [
+                    torch.empty(shape, dtype=torch.float16, pin_memory=True) for _ in range(self._capacity)
+                ]
             self._slot_events = [None] * self._capacity
         self._thread = threading.Thread(target=self._produce, name="stmem-feature-prefetch", daemon=True)
         self._thread.start()

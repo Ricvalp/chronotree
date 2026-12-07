@@ -9,13 +9,20 @@ import tempfile
 
 from stmem.tracking import RunTracker
 from stmem.training.checkpoints import atomic_checkpoint_link, file_sha256
-from stmem.training.periodic_rollouts import PeriodicRollouts
+from stmem.training.periodic_rollouts import PeriodicRollouts, router_rollout_root
+from stmem.training.periodic_router_fit import DEFAULT_FIT_LABELS
 from stmem.training.runtime import load_checkpoint
 
 
-def evaluate(checkpoint, output=None, *, fit_states=256):
-    if type(fit_states) is not int or fit_states < 1:
+def evaluate(checkpoint, output=None, *, fit_labels=None, fit_states=None):
+    if fit_states is None and fit_labels is None:
+        fit_labels = DEFAULT_FIT_LABELS
+    elif fit_states is not None and fit_labels is not None:
+        raise ValueError("Choose either --router-fit-labels or --router-fit-states")
+    if fit_states is not None and (type(fit_states) is not int or fit_states < 1):
         raise ValueError("router-fit-states must be positive")
+    if fit_labels is not None and (type(fit_labels) is not int or fit_labels < 1):
+        raise ValueError("router-fit-labels must be positive")
     checkpoint = Path(checkpoint).resolve(strict=True)
     with tempfile.TemporaryDirectory(dir=checkpoint.parent, prefix=".router-eval-") as tmp:
         # Pin the inode before reading the step or weights. last.pt can be replaced during training.
@@ -31,17 +38,23 @@ def evaluate(checkpoint, output=None, *, fit_states=256):
         if len(families) != 1 or families[0] not in ("tree", "flat"):
             raise ValueError("The checkpoint must specialize in exactly one TREE or FLAT reader")
         cfg["stage"] = "compact"
-        cfg["training"].setdefault("periodic_rollouts", {}).update(
-            enabled=True, router_evaluation=True, every_steps=1, gpu_index=0, router_fit_states=fit_states,
-        )
+        options = cfg["training"].setdefault("periodic_rollouts", {})
+        options.update(enabled=True, router_evaluation=True, every_steps=1, gpu_index=0)
         base = Path(output) if output else checkpoint.parent / "checkpoint_evaluations"
-        suffix = "" if fit_states == 256 else f"_fit{fit_states}"
+        if fit_labels is not None:
+            options.pop("router_fit_states", None)
+            options["router_fit_labels"] = fit_labels
+            suffix = f"_labels{fit_labels}"
+        else:
+            options.pop("router_fit_labels", None)
+            options["router_fit_states"] = fit_states
+            suffix = "" if fit_states == 256 else f"_fit{fit_states}"
         directory = base / f"step_{step:08d}_{sha[:16]}{suffix}"
         directory.mkdir(parents=True, exist_ok=True)
         name = f"{cfg.get('tracking', {}).get('name') or families[0]}-router-eval-{step}{suffix}"
         with (directory / "launch.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            receipt = directory / "router_rollouts" / f"step_{step:08d}" / "result.json"
+            receipt = router_rollout_root(directory, fit_labels) / f"step_{step:08d}" / "result.json"
             if not receipt.exists():
                 with RunTracker(cfg, directory, job_type="evaluation", name=name,
                                 metadata={"student_sha256": sha, "student_step": step},
@@ -65,6 +78,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--output", type=Path, help="Parent for the checkpoint-specific validation directory")
-    parser.add_argument("--router-fit-states", type=int, default=256)
+    budget = parser.add_mutually_exclusive_group()
+    budget.add_argument("--router-fit-labels", type=int, help=f"Candidate labels per fit (default {DEFAULT_FIT_LABELS})")
+    budget.add_argument("--router-fit-states", type=int, help="Reproduce a fixed demonstration-state count")
     args = parser.parse_args()
-    print(json.dumps(evaluate(args.checkpoint, args.output, fit_states=args.router_fit_states), indent=2))
+    print(json.dumps(evaluate(args.checkpoint, args.output,
+                              fit_states=args.router_fit_states, fit_labels=args.router_fit_labels), indent=2))

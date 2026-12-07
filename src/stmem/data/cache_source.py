@@ -66,11 +66,15 @@ _SELF_PATH = "src/stmem/data/cache_source.py"
 # The teacher-initialized live readers add gradient-carrying FLAT reductions
 # over encoded leaves. The new text-only freeze applies to those students.
 # The full teacher's leaf encoder and its existing freeze behavior are unchanged.
+# The attention probe's pinned staging buffers can now be written by its
+# prefetch thread during inference. Cache construction uses the synchronous
+# FeatureRowReader. Router label quotas, fitting and rollout reporting consume
+# the fixed teacher evidence after cache construction.
 # Keep those files protected: this migration accepts only this exact source
 # tree, including config validation, checkpoint I/O and W&B reporting.
-_AUDITED_PROTECTED_SHA256 = "129122c7d9a0bfa49519f118217fbc66dbfeddb5bc2db67d9683ad01e88d38af"
+_AUDITED_PROTECTED_SHA256 = "6f77a74512c1b6a97b4f3dd34155133c4d774ff2c409f18a073cf7cf06ba0362"
 _AUDITED_LEGACY_SHA256 = "9cddd3ea461824003854f5b0c42595f5f1f975224d4f59ca0be72d0e1e83dc34"
-_AUDITED_IMPLEMENTATION_SHA256 = "cf91af06735fb64c58361c7cc4a00773e4e1c8afff6ad32cb998364c6a6cf58f"
+_AUDITED_IMPLEMENTATION_SHA256 = "7b1ffa823c14d5473838b59f642b292636dcb1b89556718e1745d4dfda9c0192"
 
 
 def _implementation_fingerprint(root: Path) -> str:

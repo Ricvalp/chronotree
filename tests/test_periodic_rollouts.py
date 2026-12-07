@@ -10,7 +10,7 @@ import pytest
 from stmem.evaluation.metrics import TASKS
 from stmem.evaluation.workload import planned_episodes
 from stmem.training.checkpoints import atomic_json, file_sha256
-from stmem.training.periodic_rollouts import PeriodicRollouts, read_json
+from stmem.training.periodic_rollouts import PeriodicRollouts, read_json, router_rollout_root
 
 
 @pytest.fixture
@@ -173,7 +173,10 @@ def fitted(runner):
         router.write_text(f"synthetic-router-{runner.pending}-{step}")
         hashes[str(step)] = file_sha256(router)
     atomic_json({"status": "complete", "student_sha256": file_sha256(runner._panel() / "checkpoint.pt"),
-                 "router_sha256": hashes}, directory / "fit.json")
+                 "router_sha256": hashes,
+                 "labels": {"candidate_labels": runner.fit_labels or 3847},
+                 "identity": {"protocol": read_json(runner.root / "protocol.json")["router_fit"]}},
+                directory / "fit.json")
     runner.process.poll.return_value = 0
 
 
@@ -195,9 +198,12 @@ def completed_packet_eval(runner, successes):
     runner.process.poll.return_value = 0
 
 
-def test_serial_matched_router_panels_resume_and_retain_only_winning_pairs(sidecar):
+@pytest.mark.parametrize("target", [None, 16000])
+def test_serial_matched_router_panels_resume_and_retain_only_winning_pairs(sidecar, target):
     cfg = sidecar.cfg
     cfg["training"]["periodic_rollouts"]["router_evaluation"] = True
+    if target is not None:
+        cfg["training"]["periodic_rollouts"]["router_fit_labels"] = target
     runner = PeriodicRollouts(cfg, sidecar.directory, Mock(), family="tree")
     runner._spawn = sidecar._spawn
     for step, outcomes in [(2000, (25, 30, 40)), (6000, (28, 35, 38))]:
@@ -206,6 +212,7 @@ def test_serial_matched_router_panels_resume_and_retain_only_winning_pairs(sidec
         assert "stmem.training.periodic_router_fit" in runner._command()
         fitted(runner)
         runner.poll(step + 1)
+        assert runner.tracker.log.call_args.args[0]["rollout/fit_candidate_labels"] == (target or 3847)
         if step == 2000:
             # Training advanced to another due step during validation; never queue it.
             snapshot(runner, 4000)
@@ -227,16 +234,70 @@ def test_serial_matched_router_panels_resume_and_retain_only_winning_pairs(sidec
             row = runner.tracker.log.call_args.args[0]
             assert row["rollout/checkpoint_step"] == step
             assert row[f"rollout/{phase}_success_rate"] == successes / 200
+            assert row.get("rollout/fit_labels_requested") == target
         assert runner.pending is None
-        assert read_json(runner.root / f"step_{step:08d}/result.json")["status"] == "complete"
+        result = read_json(runner.root / f"step_{step:08d}/result.json")
+        assert result["status"] == "complete" and result.get("fit_labels_requested") == target
+    best_directory = sidecar.directory if target is None else router_rollout_root(sidecar.directory, target)
     for endpoint, best in (("5k", 6000), ("10k", 2000)):
-        result = read_json(runner.directory / f"best_router_{endpoint}.json")
+        result = read_json(best_directory / f"best_router_{endpoint}.json")
         assert result["step"] == best
-        assert file_sha256(runner.directory / result["student_path"]) == result["checkpoint_sha256"]
-        assert file_sha256(runner.directory / result["router_path"]) == result["router_sha256"]
+        assert file_sha256(best_directory / result["student_path"]) == result["checkpoint_sha256"]
+        assert file_sha256(best_directory / result["router_path"]) == result["router_sha256"]
+    assert (best_directory / "best_random_packet.pt").is_file()
     assert len(list(runner.root.rglob("router.pt"))) == 2
     assert not list(runner.root.glob("step_*/routers/*.pt"))
     assert not list(runner.root.glob("step_*/checkpoint.pt"))
+
+
+def test_new_label_budget_preserves_previous_pending_panel_and_bests_and_shares_lease(sidecar):
+    cfg = sidecar.cfg
+    options = cfg["training"]["periodic_rollouts"]
+    options.update(router_evaluation=True, router_fit_states=256)
+    old = PeriodicRollouts(cfg, sidecar.directory, Mock(), family="tree")
+    old._spawn = sidecar._spawn
+    snapshot(old, 2000)
+    legacy_best = old.directory / "best_random_packet.pt"
+    legacy_best.write_bytes(b"synthetic-best")
+    legacy_receipt = old.directory / "best_random_packet.json"
+    atomic_json({"macro_success": 0.9, "step": 1000}, legacy_receipt)
+    del options["router_fit_states"]
+    options["router_fit_labels"] = 16000
+    runner = PeriodicRollouts(cfg, sidecar.directory, Mock(), family="tree")
+    runner._spawn = Mock(side_effect=sidecar._spawn)
+    assert runner.root == old.root / "labels_16000" and runner.pending is None
+    with old._lease() as lease:
+        assert lease
+        snapshot(runner, 4000)
+        assert read_json(runner.root / "step_00004000/result.json")["reason"] == "external_evaluator"
+        runner._spawn.assert_not_called()
+    snapshot(runner, 6000)
+    assert runner.pending == 6000
+    fitted(runner)
+    runner.poll(6001)
+    runner.poll(6002)
+    completed_packet_eval(runner, 10)
+    runner.poll(6003)
+    assert read_json(runner.root / "best_random_packet.json")["step"] == 6000
+    assert read_json(old.pending_path)["step"] == 2000
+    assert legacy_best.read_bytes() == b"synthetic-best" and read_json(legacy_receipt)["step"] == 1000
+
+
+def test_wrong_label_count_aborts_before_simulation(sidecar):
+    cfg = sidecar.cfg
+    cfg["training"]["periodic_rollouts"].update(router_evaluation=True, router_fit_labels=16000)
+    runner = PeriodicRollouts(cfg, sidecar.directory, sidecar.tracker, family="tree")
+    runner._spawn = sidecar._spawn
+    snapshot(runner, 2000)
+    fitted(runner)
+    fit_path = runner._panel() / "routers/fit.json"
+    fit = read_json(fit_path)
+    fit["labels"]["candidate_labels"] -= 1
+    atomic_json(fit, fit_path)
+    runner.poll(2001)
+    result = read_json(runner.root / "step_00002000/result.json")
+    assert result["status"] == "failed" and list(result["phases"]) == ["fit"]
+    assert "16000" in result["phases"]["fit"]["error"] and runner.pending is None
 
 
 def test_interrupted_fit_relaunches_for_same_frozen_student(sidecar, monkeypatch):
@@ -262,6 +323,49 @@ def test_interrupted_fit_relaunches_for_same_frozen_student(sidecar, monkeypatch
     assert sha == file_sha256(resume._panel() / "checkpoint.pt")
 
 
+def test_router_panel_reports_completed_episodes_during_long_simulations(sidecar, monkeypatch):
+    cfg = sidecar.cfg
+    cfg["training"]["periodic_rollouts"]["router_evaluation"] = True
+    runner = PeriodicRollouts(cfg, sidecar.directory, Mock(), family="tree")
+    runner._spawn = sidecar._spawn
+    clock = Mock(return_value=100.0)
+    monkeypatch.setattr("stmem.training.periodic_rollouts.time.monotonic", clock)
+    snapshot(runner, 2000)
+    fitted(runner)
+    runner.poll(2100)
+    runner.poll(2101)
+    assert runner.phase == "random_packet"
+    runner.tracker.log.reset_mock()
+    summary = runner._output() / "summary.json"
+    atomic_json({"overall": {"completed": 12, "planned": 200, "recorded": 13, "errors": 1}}, summary)
+    runner.poll(2110)
+    runner.tracker.log.assert_called_once_with({
+        "rollout_progress/checkpoint_step": 2000, "rollout_progress/phase": "random_packet",
+        "rollout_progress/episodes_completed": 12, "rollout_progress/episodes_planned": 200,
+        "rollout_progress/random_packet_percent": 6.0,
+    }, step=2110)
+    atomic_json({"overall": {"completed": 18, "planned": 200}}, summary)
+    runner.poll(2500)  # Many optimizer updates can occur between filesystem reads.
+    clock.return_value += 61
+    runner.poll(2550)
+    assert runner.tracker.log.call_args.args[0]["rollout_progress/random_packet_percent"] == 9.0
+    clock.return_value += 61
+    runner.poll(2700)
+    assert runner.tracker.log.call_count == 2  # Unchanged count.
+    summary.write_text("{")
+    clock.return_value += 61
+    runner.poll(2900)
+    assert runner.tracker.log.call_count == 2  # A partial report cannot fail the trainer.
+    completed_packet_eval(runner, successes=40)
+    runner.poll(3100)
+    assert runner.tracker.log.call_args_list[-2].args[0]["rollout_progress/random_packet_percent"] == 100
+    assert runner.tracker.log.call_args.args[0]["rollout/random_packet_success_rate"] == .2
+    runner.poll(3200)
+    atomic_json({"overall": {"completed": 18, "planned": 200}}, runner._output() / "summary.json")
+    runner.poll(3201)
+    assert runner.tracker.log.call_args.args[0]["rollout_progress/router_5k_percent"] == 9.0
+
+
 @pytest.mark.parametrize("fail_fit", [False, True])
 def test_one_off_evaluation_lifecycle_and_duplicate_launch(sidecar, monkeypatch, fail_fit):
     """Run the standalone entry point with a synthetic checkpoint, stub SDK and simulator."""
@@ -281,7 +385,7 @@ def test_one_off_evaluation_lifecycle_and_duplicate_launch(sidecar, monkeypatch,
     monkeypatch.setattr(wandb, "init", init)
     monkeypatch.delenv("WANDB_MODE", raising=False)
     monkeypatch.setattr("stmem.training.periodic_rollouts.time.sleep", lambda _: None)
-    root = sidecar.directory / "campaign" / f"step_{step:08d}_{file_sha256(checkpoint)[:16]}"
+    root = sidecar.directory / "campaign" / f"step_{step:08d}_{file_sha256(checkpoint)[:16]}_labels16000"
     root.mkdir(parents=True)
     with (root / "launch.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

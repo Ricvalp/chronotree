@@ -21,6 +21,8 @@ from hpc.train_compact import inspect_cache, inspect_hierarchy, inspect_selected
 from hpc.utility_jobs import validate_resources  # noqa: E402
 from stmem.config import digest, run_dir, validate_config  # noqa: E402
 from stmem.data.hierarchy_cache import default_hierarchy_root  # noqa: E402
+from stmem.training.periodic_rollouts import router_rollout_root  # noqa: E402
+from stmem.training.periodic_router_fit import DEFAULT_FIT_LABELS  # noqa: E402
 from stmem.vision.frozen import resolve_visual_features  # noqa: E402
 
 DEFAULT_ARMS = ("tree_random", "flat_random", "tree_effect", "tree_scratch")
@@ -38,6 +40,10 @@ A2A_ARMS = {
 ARMS = (*DEFAULT_ARMS, "tree_scratch_b512", *A2A_ARMS)
 # Source recorded by the original four 200k runs (53ba4a2).
 _RANDOM_ONLY_SOURCE = "f93005cbe9f020f0a853a96e4f628bd31c61335cd7d8e9524f61f12cdc897bd3"
+# Reviewed a2a source transitions preserve the original training configuration.
+_A2A_ORIGINAL_SOURCE = "a71bc62b79bda997e9b647518e266db500ac771e5e69c45ade7f879d8ea7cf4b"
+_A2A_DIAGNOSTICS_SOURCE = "711c480c56f5adea5e2eee4631b18bf56f35a76769d1d0b91b3a26892c9d3cfb"
+_A2A_FIXED_SOURCE = "a0507df3fcb9830547e7b6fde15e2f6b6e13ad32c2847e92868f721fe03782f1"
 
 
 def arm_recipe(arm):
@@ -94,7 +100,7 @@ def student_config(base, arm, root, hierarchy, args):
 def ready_plan(path):
     plan = read_json(path)
     require_hash(plan["config"], plan["config_sha256"], "Reader student configuration")
-    if source_hash(Path(plan["repo"])) != plan["source_sha256"]:
+    if source_hash(Path(plan.get("code_root", plan["repo"]))) != plan["source_sha256"]:
         raise ValueError("Training source changed after submission")
     if plan["resume"]:
         require_hash(plan["resume"], plan["resume_sha256"], "Resume checkpoint")
@@ -106,7 +112,7 @@ def ready_plan(path):
         require_hash(plan["teacher"], plan["teacher_sha256"], "Selected teacher")
 
 
-def launch(repo, site, args, arm, cfg, teacher, fingerprint):
+def launch(repo, code_root, site, args, arm, cfg, teacher, fingerprint):
     name = cfg["tracking"]["name"]
     generated = repo / "hpc/generated" / name
     generated.mkdir(parents=True, exist_ok=True)
@@ -134,10 +140,18 @@ def launch(repo, site, args, arm, cfg, teacher, fingerprint):
         if previous and (args.submit or args.upgrade_monitoring) and previous["job_id"] in active_user_job_ids():
             print(f"{arm}: already submitted as {previous['job_id']}")
             return
+        previous_source = None
         if previous and previous["signature"] != signature:
-            if not (args.upgrade_monitoring and previous["signature"] == digest([cfg, _RANDOM_ONLY_SOURCE, teacher_sha])):
-                raise ValueError(f"Source or teacher changed since submitting {name}; use the reviewed "
-                                 "--resume --upgrade-monitoring migration for the original specialist runs")
+            reviewed_sources = ()
+            if arm in A2A_ARMS and args.resume and fingerprint == _A2A_FIXED_SOURCE:
+                reviewed_sources = (_A2A_ORIGINAL_SOURCE, _A2A_DIAGNOSTICS_SOURCE)
+            elif arm not in A2A_ARMS and args.upgrade_monitoring:
+                reviewed_sources = (_RANDOM_ONLY_SOURCE,)
+            previous_source = next((source for source in reviewed_sources
+                                    if previous["signature"] == digest([cfg, source, teacher_sha])), None)
+            if previous_source is None:
+                raise ValueError(f"Source or teacher changed since submitting {name}; "
+                                 "no matching reviewed resume migration")
         if (previous or (output / "last.pt").exists()) and not args.resume:
             raise ValueError(f"{name} has a previous attempt; use --resume")
         if not cfg_path.exists():
@@ -145,12 +159,21 @@ def launch(repo, site, args, arm, cfg, teacher, fingerprint):
                 raise ValueError(f"Unowned nonempty training directory {output}")
             cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False))
         checkpoint = output / "last.pt"
-        if args.upgrade_monitoring and previous and not checkpoint.is_file():
-            raise ValueError(f"Cannot resume {name}: missing checkpoint {checkpoint}")
+        if not checkpoint.is_file():
+            if args.upgrade_monitoring and previous:
+                raise ValueError(f"Cannot resume {name}: missing checkpoint {checkpoint}")
+            if previous_source in (_A2A_ORIGINAL_SOURCE, _A2A_DIAGNOSTICS_SOURCE):
+                metrics = output / "metrics.jsonl"
+                if (any(output.glob("*.pt")) or (output / "partial.json").exists()
+                        or (metrics.exists() and metrics.stat().st_size)):
+                    raise ValueError(f"Cannot resume {name}: training artifacts exist but {checkpoint} is missing")
+                print(f"{arm}: previous attempt saved no updates; starting at step zero")
         resume = str(checkpoint) if args.resume and checkpoint.exists() else None
-        protocol_path = output / "router_rollouts/protocol.json"
-        if protocol_path.exists() and read_json(protocol_path)["router_fit"]["fit_states"] != args.router_fit_states:
-            raise ValueError(f"{name} already has a different router-fit state count; see {protocol_path}")
+        protocol_path = router_rollout_root(output, args.router_fit_labels) / "protocol.json"
+        budget_key, budget = (("fit_states", args.router_fit_states) if args.router_fit_states is not None
+                              else ("fit_labels", args.router_fit_labels))
+        if protocol_path.exists() and read_json(protocol_path)["router_fit"].get(budget_key) != budget:
+            raise ValueError(f"{name} already has a different router {budget_key} budget; see {protocol_path}")
         logs = generated / "logs"
         logs.mkdir(exist_ok=True)
         h200 = cfg["profile"] == "h200_2gpu"
@@ -162,10 +185,15 @@ def launch(repo, site, args, arm, cfg, teacher, fingerprint):
                     gpus=2, cpus=64, mem="192G",
                     walltime=args.walltime or ("36:00:00" if arm in A2A_ARMS else "72:00:00"),
                     resume=resume, resume_sha256=sha256(checkpoint) if resume else None,
-                    attention_every=10, rollout_routers=True, router_fit_states=args.router_fit_states,
+                    attention_every=10, rollout_routers=True,
                     scratch_no_recompute=arm in SCRATCH_BUDGETS and args.scratch_no_recompute)
+        plan[f"router_{budget_key}"] = budget
         if arm in A2A_ARMS:
             plan["job_name"] = arm
+        if code_root != repo:
+            plan["code_root"] = str(code_root)
+        if previous_source:
+            plan["previous_source_sha256"] = previous_source
         if args.exclude:
             validate_resources(plan["partition"], "h200" if h200 else "b200", args.exclude)
             plan["exclude"] = args.exclude
@@ -198,6 +226,8 @@ def main(argv=None):
                         help="Site account, QOS and environment for H200 allocations")
     parser.add_argument("--name", type=profile_name, default="reader_students_140k")
     parser.add_argument("--cache-name", type=profile_name, default="memory_fv140k_seed0")
+    parser.add_argument("--code-root", type=Path,
+                        help="Checkout to execute; caches, run directories and launch receipts stay under the site repo")
     arms = parser.add_mutually_exclusive_group()
     arms.add_argument("--arms", nargs="+", choices=ARMS, default=DEFAULT_ARMS)
     arms.add_argument("--a2a", action="store_true", help="Select the six teacher-initialized two-GPU experiments")
@@ -209,11 +239,16 @@ def main(argv=None):
     parser.add_argument("--eval-every", type=positive_integer, default=2000)
     parser.add_argument("--eval-episodes", type=positive_integer, default=200)
     parser.add_argument("--eval-workers", type=positive_integer, default=4)
-    parser.add_argument("--router-fit-states", type=positive_integer, default=256,
-                        help="Number of fitting demonstration decisions relabeled per student snapshot")
+    fit_budget = parser.add_mutually_exclusive_group()
+    fit_budget.add_argument("--router-fit-labels", type=positive_integer,
+                            help=f"Exact packet candidate labels per student snapshot (default {DEFAULT_FIT_LABELS})")
+    fit_budget.add_argument("--router-fit-states", type=positive_integer,
+                            help="Use the previous decision-count protocol for this number of fitting decisions")
     parser.add_argument("--walltime", type=walltime, help="Defaults to 36h for a2a jobs and 72h for the original jobs")
     parser.add_argument("--exclude", help="Comma-separated Slurm node names to avoid for this allocation")
     args = parser.parse_args(argv)
+    if args.router_fit_states is None and args.router_fit_labels is None:
+        args.router_fit_labels = DEFAULT_FIT_LABELS
     if args.a2a:
         args.arms = tuple(A2A_ARMS)
     if args.upgrade_monitoring and not args.resume:
@@ -221,7 +256,12 @@ def main(argv=None):
     try:
         site = read_site(args.site)
         repo = absolute_path(site.get("STMEM_REPO_ROOT", REPO), REPO)
-        fingerprint = source_hash(repo)
+        code_root = absolute_path(args.code_root, repo) if args.code_root is not None else repo
+        if args.code_root is not None:
+            for relative in ("src/stmem/train.py", "hpc/reader_students.py", "hpc/run_job.sh"):
+                if not (code_root / relative).is_file():
+                    raise ValueError(f"Incomplete --code-root checkout: missing {code_root / relative}")
+        fingerprint = source_hash(code_root)
         teacher, hierarchy = {}, None
         # The frozen configuration comes directly from the accepted checkpoint.
         # For a scratch-only job, the same published recipe suffices on its own.
@@ -248,7 +288,7 @@ def main(argv=None):
             root = repo / "runs" / (arm if arm in A2A_ARMS else f"{args.name}_{arm}")
             cfg = student_config(base, arm, root, hierarchy, args)
             job_site = read_site(args.h200_site) if cfg["profile"] == "h200_2gpu" else site
-            launch(repo, job_site, args, arm, cfg, {} if arm in SCRATCH_BUDGETS else teacher, fingerprint)
+            launch(repo, code_root, job_site, args, arm, cfg, {} if arm in SCRATCH_BUDGETS else teacher, fingerprint)
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"{exc}\n")
 

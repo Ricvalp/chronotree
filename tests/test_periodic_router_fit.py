@@ -15,6 +15,63 @@ from stmem.training import periodic_router_fit as fitter
 from stmem.training.utility_routers import load_utility_router
 
 
+def test_exact_labels_use_matched_fitting_decisions_and_keep_ties(indexed, monkeypatch):  # noqa: F811
+    cfg, data, policy, cache, hierarchy = indexed
+    cfg["model"]["budget"] = 16
+    cfg["training"]["periodic_rollouts"] = {"router_fit_labels": 17}
+    inventories = []
+    draws = []
+    used_draws = []
+
+    def signed_ties(policy, item, histories, seeds):
+        used_draws.append((tuple(seeds), len(histories) - 1))
+        return torch.zeros(len(histories) - 1) if len(used_draws) % 2 else -torch.ones(len(histories) - 1)
+
+    monkeypatch.setattr(fitter, "packet_labels", signed_ties)
+    for family in ("tree", "flat"):
+        cfg["training"]["context_mix"] = {family: 1}
+        protocol = fitter.fit_protocol(cfg)
+        assert protocol["fit_labels"] == 17 and "fit_states" not in protocol
+        references = fitter.fitting_decisions(data, protocol)
+        assert len(set(references)) == len(references)
+        assert all(data.label_partition(i) == "train" for i, _ in references)
+        used_draws.clear()
+        reader = UtilityDataReader(data, cfg, cache.root, hierarchy)
+        try:
+            table, inventory = fitter.collect_labels(policy, data, reader, protocol)
+        finally:
+            reader.close()
+        assert inventory["candidate_labels_by_task"] == {"TaskA": 9, "TaskB": 8}
+        assert inventory["candidate_labels"] == 17
+        assert all(len(column) == 17 for column in table)
+        assert set(table[2].tolist()) == {-1, 0}
+        draws.append(used_draws.copy())
+        inventories.append(inventory)
+    assert draws[0] == draws[1]
+    assert inventories[0] == inventories[1]
+
+
+def test_exact_labels_reject_shortfall_and_conflicting_targets(indexed, monkeypatch):  # noqa: F811
+    cfg, data, policy, cache, hierarchy = indexed
+    options = cfg["training"]["periodic_rollouts"] = {"router_fit_labels": 3, "router_fit_states": 256}
+    cfg["training"]["context_mix"] = {"tree": 1}
+    with pytest.raises(ValueError, match="only one"):
+        fitter.fit_protocol(cfg)
+    options.clear()
+    assert fitter.fit_protocol(cfg)["fit_states"] == 256
+    options["router_fit_labels"] = True
+    with pytest.raises(ValueError, match="positive number"):
+        fitter.fit_protocol(cfg)
+    options["router_fit_labels"] = 3
+    monkeypatch.setattr(fitter, "panel_candidates", lambda *args: [])
+    reader = UtilityDataReader(data, cfg, cache.root, hierarchy)
+    try:
+        with pytest.raises(ValueError, match="TaskA: exhausted .*0/2"):
+            fitter.collect_labels(policy, data, reader, fitter.fit_protocol(cfg))
+    finally:
+        reader.close()
+
+
 @pytest.mark.parametrize("family", ["tree", "flat"])
 def test_frozen_cached_and_freshly_encoded_supervision(indexed, family):  # noqa: F811
     cfg, data, policy, cache, hierarchy = indexed
@@ -53,7 +110,7 @@ def test_panel_endpoints_resume_and_deploy(tmp_path, fixture, monkeypatch, initi
     cfg["training"].update(
         context_mix={family: 1},
         student_initialization=initialization,
-        periodic_rollouts={"router_fit_states": 4, "execute_actions": 2},
+        periodic_rollouts={"router_fit_labels": 9, "execute_actions": 2},
     )
     cfg["model"]["budget"] = 16
     config = tmp_path / "config.json"
@@ -73,6 +130,7 @@ def test_panel_endpoints_resume_and_deploy(tmp_path, fixture, monkeypatch, initi
     output = tmp_path / "routers"
     monkeypatch.setattr(fitter, "ENDPOINTS", (1, 3))
     result = fitter.run(config, checkpoint, output, device="cpu")
+    assert result["labels"]["candidate_labels"] == 9
     assert set(result["router_sha256"]) == {"1", "3"}
     assert result["identity"]["teacher_sha256"] == dependencies.get("teacher")
     episode = data.episode(0)

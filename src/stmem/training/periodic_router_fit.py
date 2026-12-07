@@ -38,6 +38,7 @@ from stmem.training.utility_routers import CHECKPOINT_SCHEMA, load_utility_route
 
 
 ENDPOINTS = (5000, 10000)
+DEFAULT_FIT_LABELS = 16_000
 
 
 def fit_protocol(cfg):
@@ -45,15 +46,24 @@ def fit_protocol(cfg):
     if len(families) != 1 or families[0] not in ("TREE", "FLAT"):
         raise ValueError("Periodic router needs a single TREE or FLAT student")
     options = cfg["training"]["periodic_rollouts"]
-    states = options.get("router_fit_states", 256)
-    if type(states) is not int or states < 1:
-        raise ValueError("router_fit_states must be a positive number of train decisions")
+    if "router_fit_labels" in options:
+        if "router_fit_states" in options:
+            raise ValueError("Specify only one of router_fit_labels and router_fit_states")
+        target = options["router_fit_labels"]
+        if type(target) is not int or target < 1:
+            raise ValueError("router_fit_labels must be a positive number of candidate labels")
+        sampling = {"recipe": "periodic_expert_fm_matched_candidate_labels_v2", "fit_labels": target}
+    else:
+        # Older snapshots also omitted the implicit 256-decision default.
+        states = options.get("router_fit_states", 256)
+        if type(states) is not int or states < 1:
+            raise ValueError("router_fit_states must be a positive number of train decisions")
+        sampling = {"recipe": "periodic_expert_fm_completed_packet_v1", "fit_states": states}
     return {
-        "recipe": "periodic_expert_fm_completed_packet_v1",
+        **sampling,
         "scope": "development",
         "reader": families[0],
         "seed": int(cfg["seed"]),
-        "fit_states": states,
         "label_split_seed": cfg["labels"]["seed"],
         "label_fit_fraction": cfg["labels"]["split_fraction"],
         "budget": int(cfg["model"]["budget"]),
@@ -214,79 +224,105 @@ def live_inputs(policy, decision):
     return item, live.archive, lambda rows: _take(live.columns, np.asarray(rows, dtype=np.int64)), live.bank
 
 
-def fitting_decisions(data, protocol):
-    """Task-balanced sample without replacement, from fitting episodes only."""
-    references = []
-    quotient, remainder = divmod(protocol["fit_states"], len(data.tasks))
+def _decision_groups(data, protocol):
+    """Task-balanced targets and a deterministic fitting-only decision order."""
+    label_budget = "fit_labels" in protocol
+    total = protocol["fit_labels"] if label_budget else protocol["fit_states"]
+    quotient, remainder = divmod(total, len(data.tasks))
     for slot, task in enumerate(data.tasks):
+        target = quotient + int(slot < remainder)
         fitting = {i for i in data.by_task[task] if data.label_partition(i) == "train"}
-        pool = [(i, t) for i, t in data.candidates[task] if i in fitting]
-        count = quotient + int(slot < remainder)
-        if count > len(pool):
-            raise ValueError(f"{task} has {len(pool)} distinct train decisions, requested {count}")
+        pool = [ref for ref in data.candidates[task] if ref[0] in fitting]
         rng = random.Random(stable_seed(protocol["seed"], "periodic_router_train_panel", task))
-        references.extend(rng.sample(pool, count))
-    return references
+        if label_budget:
+            rng.shuffle(pool)
+        else:
+            if target > len(pool):
+                raise ValueError(f"{task} has {len(pool)} distinct train decisions, requested {target}")
+            pool = rng.sample(pool, target)
+        yield task, target, pool
+
+
+def fitting_decisions(data, protocol):
+    """Ordered decision pool. Label-quota collection stops as each task fills."""
+    return [ref for _, _, refs in _decision_groups(data, protocol) for ref in refs]
+
+
+def _decision_label_rows(policy, data, reader, protocol, episode_index, index, remaining):
+    task, episode = episode_name(data, episode_index)
+    if reader is None:
+        decision = data.decision(episode_index, index)
+        item, archive, columns, bank = live_inputs(policy, decision)
+    else:
+        state = {"task": task, "episode_id": episode, "decision_index": index, "episode_index": episode_index}
+        item, archive, columns, bank = cached_inputs(reader, state, protocol)
+    seed = stable_seed(protocol["seed"], task, episode, index, "periodic-router")
+    panels = panel_candidates(archive, protocol, seed)
+    if remaining is not None and panels:
+        # Keep TREE and FLAT on the same decisions and prefix strata even when one
+        # reader offers fewer alternatives. Only our own packets are encoded/scored.
+        other = "FLAT" if protocol["reader"] == "TREE" else "TREE"
+        other_panels = panel_candidates(archive, {**protocol, "reader": other}, seed)
+        matched = []
+        for (base, packets), (_, alternatives) in zip(panels, other_panels):
+            n = min(len(packets), len(alternatives), remaining)
+            if n:
+                # The proposer emits candidates in seeded, source-balanced random order.
+                matched.append((base, packets[:n]))
+                remaining -= n
+        panels = matched
+    seeds = [draw_seed(protocol["seed"], task, episode, index, "discovery", i)
+             for i in range(protocol["discovery_draws"])]
+    kwargs = {"width": policy.config["model"]["width"], "budget": protocol["budget"]}
+    for base, packets in panels:
+        cost = packets[0]["cost"]
+        background = bank(base)
+        query = query_features(item["current"], item["text"], background, item["clocks"], packet_cost=cost, **kwargs)
+        keys = candidate_features(columns([p["region"] for p in packets]), cost=cost, **kwargs)
+        gains = packet_labels(policy, item, [background, *(bank(p["final"]) for p in packets)], seeds)
+        yield query.expand(len(packets), -1), keys, gains
 
 
 @torch.no_grad()
 def collect_labels(policy, data, reader, protocol):
-    queries, features, labels = [], [], []
-    measured = 0
-    references = fitting_decisions(data, protocol)
-    for pos, (episode_index, index) in enumerate(references):
-        task, episode = episode_name(data, episode_index)
-        if reader is None:
-            decision = data.decision(episode_index, index)
-            item, archive, columns, bank = live_inputs(policy, decision)
-        else:
-            state = {
-                "task": task,
-                "episode_id": episode,
-                "decision_index": index,
-                "episode_index": episode_index,
-            }
-            item, archive, columns, bank = cached_inputs(reader, state, protocol)
-        seed = stable_seed(protocol["seed"], task, episode, index, "periodic-router")
-        panels = panel_candidates(archive, protocol, seed)
-        measured += bool(panels)
-        seeds = [
-            draw_seed(protocol["seed"], task, episode, index, "discovery", i)
-            for i in range(protocol["discovery_draws"])
-        ]
-        for base, packets in panels:
-            cost = packets[0]["cost"]
-            background = bank(base)
-            kwargs = {"width": policy.config["model"]["width"], "budget": protocol["budget"]}
-            query = query_features(
-                item["current"], item["text"], background, item["clocks"], packet_cost=cost, **kwargs
-            )
-            keys = candidate_features(columns([p["region"] for p in packets]), cost=cost, **kwargs)
-            gains = packet_labels(policy, item, [background, *(bank(p["final"]) for p in packets)], seeds)
-            queries.append(query.expand(len(packets), -1))
-            features.append(keys)
-            labels.append(gains)
-        if pos == 0 or (pos + 1) % 16 == 0:
-            print(
-                json.dumps(
-                    {
-                        "phase": "router_labels",
-                        "train_states_seen": pos + 1,
-                        "states_with_candidates": measured,
-                        "contexts": len(queries),
-                    }
-                ),
-                flush=True,
-            )
-    if not queries:
+    label_budget = "fit_labels" in protocol
+    rows, references = [], []
+    labels_by_task = {}
+    measured = total = 0
+    for task, target, pool in _decision_groups(data, protocol):
+        count = 0
+        for episode_index, index in pool:
+            if label_budget and count == target:
+                break
+            references.append((episode_index, index))
+            decision_rows = list(_decision_label_rows(
+                policy, data, reader, protocol, episode_index, index, target - count if label_budget else None
+            ))
+            measured += bool(decision_rows)
+            n = sum(len(gains) for _, _, gains in decision_rows)
+            count += n
+            total += n
+            rows.extend(decision_rows)
+            if len(references) == 1 or len(references) % 16 == 0:
+                print(json.dumps({"phase": "router_labels", "train_states_seen": len(references),
+                                  "states_with_candidates": measured, "contexts": len(rows),
+                                  "candidate_labels": total}), flush=True)
+        if label_budget and count != target:
+            raise ValueError(f"{task}: exhausted {len(pool)} distinct fitting decisions with {count}/{target} "
+                             "requested matched candidate labels")
+        labels_by_task[task] = count
+    if not rows:
         raise ValueError("Train decision panel contained no feasible packet refinements")
-    return tuple(torch.cat(values) for values in (queries, features, labels)), {
+    counts = {
         "fit_decisions_sha256": digest(references),
-        "states_drawn": protocol["fit_states"],
+        "states_drawn": len(references),
         "states_with_candidates": measured,
-        "contexts": len(queries),
-        "candidate_labels": sum(len(gain) for gain in labels),
+        "contexts": len(rows),
+        "candidate_labels": total,
     }
+    if label_budget:
+        counts["candidate_labels_by_task"] = labels_by_task
+    return tuple(torch.cat(values) for values in zip(*rows)), counts
 
 
 def fit(table, cfg, identity, output, device):
@@ -376,6 +412,7 @@ def run(config, checkpoint, output, *, device="cuda"):
         if (
             receipt["status"] != "complete"
             or receipt["identity"] != identity
+            or ("fit_labels" in p and receipt.get("labels", {}).get("candidate_labels") != p["fit_labels"])
             or any(
                 file_sha256(output / f"step_{step:08d}.pt") != receipt["router_sha256"][str(step)]
                 for step in ENDPOINTS
