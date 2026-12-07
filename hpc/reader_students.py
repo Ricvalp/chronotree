@@ -27,13 +27,20 @@ DEFAULT_ARMS = ("tree_random", "flat_random", "tree_effect", "tree_scratch")
 SCRATCH_BUDGETS = {"tree_scratch": 128, "tree_scratch_b512": 512}
 # Job identifiers are also the run directory and the W&B display name.
 # Each tuple specifies the sole history reader, its token limit and initialization.
-A2A_ARMS = {
+ORIGINAL_A2A_ARMS = {
     "a2a_01": ("tree", 512, "teacher"),
     "a2a_02": ("flat", 512, "teacher"),
     "a2a_03": ("tree", 512, "teacher_trainable_tokenizer"),
     "a2a_04": ("flat", 512, "teacher_trainable_tokenizer"),
     "a2a_05": ("tree", 128, "teacher_trainable_tokenizer"),
     "a2a_06": ("flat", 128, "teacher_trainable_tokenizer"),
+}
+A2A_ARMS = {
+    **ORIGINAL_A2A_ARMS,
+    "a2a_07": ("tree", 128, "teacher"),
+    "a2a_08": ("flat", 128, "teacher"),
+    "a2a_09": ("tree", 512, "teacher"),
+    "a2a_10": ("flat", 512, "teacher"),
 }
 ARMS = (*DEFAULT_ARMS, "tree_scratch_b512", *A2A_ARMS)
 # Source recorded by the original four 200k runs (53ba4a2).
@@ -60,7 +67,7 @@ def student_config(base, arm, root, hierarchy, args):
     family, budget, initialization = arm_recipe(arm)
     scratch = initialization == "scratch"
     live = initialization != "teacher"
-    cfg.update(stage="compact", profile="h200_2gpu" if arm in A2A_ARMS and budget == 128 else "b200_2gpu")
+    cfg.update(stage="compact", profile="h200_2gpu" if arm in {"a2a_05", "a2a_06"} else "b200_2gpu")
     cfg["paths"]["run_root"] = str(root)
     cfg["checkpoints"]["compact"] = str(run_dir(cfg, "compact") / "selected.pt")
     model, training = cfg["model"], cfg["training"]
@@ -234,7 +241,7 @@ def main(argv=None):
                         help="Checkout to execute; caches, run directories and launch receipts stay under the site repo")
     arms = parser.add_mutually_exclusive_group()
     arms.add_argument("--arms", nargs="+", choices=ARMS, default=DEFAULT_ARMS)
-    arms.add_argument("--a2a", action="store_true", help="Select the six teacher-initialized two-GPU experiments")
+    arms.add_argument("--a2a", action="store_true", help="Select the original six teacher-initialized experiments (a2a_01–06)")
     parser.add_argument("--steps", type=positive_integer, default=200_000)
     parser.add_argument("--candidates", type=int, choices=range(4, 9), default=4)
     parser.add_argument("--scratch-microbatch", type=positive_integer, default=4)
@@ -251,7 +258,7 @@ def main(argv=None):
     parser.add_argument("--exclude", help="Comma-separated Slurm node names to avoid for this allocation")
     args = parser.parse_args(argv)
     if args.a2a:
-        args.arms = tuple(A2A_ARMS)
+        args.arms = tuple(ORIGINAL_A2A_ARMS)
     if args.upgrade_monitoring and not args.resume:
         parser.error("--upgrade-monitoring requires --resume")
     try:

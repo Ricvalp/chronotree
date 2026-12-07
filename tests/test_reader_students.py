@@ -260,6 +260,31 @@ def test_a2a_recovery_in_isolated_checkout_keeps_original_run(launcher, monkeypa
         reader_students.ready_plan(plan["startup_plan"])
 
 
+def test_fresh_frozen_comparison_uses_b200_at_both_budgets(launcher, monkeypatch):  # noqa: F811
+    from stmem.training.periodic_rollouts import PeriodicRollouts
+
+    monkeypatch.setattr(reader_students, "inspect_hierarchy", lambda *_: None)
+    arms = {"a2a_07": ("tree", 128), "a2a_08": ("flat", 128),
+            "a2a_09": ("tree", 512), "a2a_10": ("flat", 512)}
+    reader_students.main(["--site", str(launcher.site), "--cache-name", "memory_fv_seed0",
+                          "--arms", *arms, "--eval-every", "10000", "--eval-episodes", "200",
+                          "--workers-per-rank", "24", "--dry-run"])
+    for arm, (family, budget) in arms.items():
+        plan = json.loads((launcher.repo / "hpc/generated" / arm / "plan.json").read_text())
+        cfg = yaml.safe_load(Path(plan["config"]).read_text())
+        assert plan["resume"] is None and plan["teacher"] == str(launcher.teacher)
+        assert (plan["job_name"], plan["partition"], plan["gres"]) == (arm, "aiq", "gpu:b200:2")
+        assert plan["loader_workers"] == 24 and plan["walltime"] == "36:00:00"
+        assert cfg["training"]["student_initialization"] == "teacher" and cfg["model"]["budgets"] == [budget]
+        assert cfg["training"]["context_mix"] == {family: 1.0} and cfg["training"]["steps"] == 200000
+        assert cfg["training"]["periodic_rollouts"]["every_steps"] == 10000
+        panel = PeriodicRollouts(cfg, plan["output"], None, family=family)
+        panel.pending = 10000
+        command = panel._command()
+        assert len(panel.planned) == 200 and command[command.index("--budget") + 1] == str(budget)
+        assert command[command.index("--packet-selection") + 1] == "random"
+
+
 def test_packed_options_preserve_saved_frozen_config_and_pin_manifest(launcher, monkeypatch):  # noqa: F811
     from stmem.data import packed_arrays
 

@@ -60,6 +60,24 @@ If a retry repeatedly gets the same unavailable GPUs, pass `--exclude <node>` on
 
 Each allocation requests 36 hours, with a training target of 200k updates. The pretrained CLIP feature extractor and teacher text encoder stay frozen in every run. When the point-cloud tokenizer is trainable, the optimizer updates its CLIP feature projection and point-cloud encoder alongside the policy. Those students encode the observed points with their current weights at training and validation time. The frozen arms reuse the accepted teacher's encoded cache. The live arms use a per-GPU microbatch of 4 and the frozen arms use 64. Use `--dry-run` in place of `--submit` to render the plans or `--arms a2a_03 a2a_04` in place of `--a2a` to select a subset.
 
+## Frozen tokenizer at 128 and 512 history tokens
+
+`a2a_07` (TREE) and `a2a_08` (FLAT) use 128 tokens. `a2a_09` (TREE) and `a2a_10` (FLAT) use 512. Each starts at student step zero from the selected 140k teacher, with its own training directory and W&B run. The two completed loader benchmarks favored 24 workers per rank with the packed cache. They measured input throughput for the 512-token models. The 128-token runs use the same setting.
+
+Once this launcher is available on the HPC, run the following from the main checkout with `STMEM_CODE_ROOT` pointing to the checkout containing it.
+
+```bash
+PYTHONPATH="$STMEM_CODE_ROOT/src:$STMEM_CODE_ROOT" \
+  .venv/bin/python "$STMEM_CODE_ROOT/hpc/reader_students.py" \
+  --site "$PWD/hpc/site_b200_4gpu.env" --code-root "$STMEM_CODE_ROOT" \
+  --arms a2a_07 a2a_08 a2a_09 a2a_10 \
+  --packed-root /hpc/home/phi/rvalperga/data/chronotree-cache/frozen_140k_packed_v1 \
+  --workers-per-rank 24 --steps 200000 --walltime 36:00:00 \
+  --eval-every 10000 --eval-episodes 200 --submit
+```
+
+Each allocation requests two B200s on `aiq`. Every 10k updates the trainer saves a numbered checkpoint and starts a random-refinement evaluation for its own reader and token budget. If an earlier evaluation is active, it skips the new evaluation and still saves the checkpoint.
+
 ## Benchmark the frozen history reader
 
 The frozen TREE and FLAT runs can gather immutable history columns from a read-only memory-mapped file per task. The operating system shares file pages across workers. The original HDF5 caches still supply current observations, text and causal decision roots. TREE uses the same random frontier and FLAT computes residuals over exactly the same unselected leaves. The sidecar is built from the existing frozen teacher cache and hierarchy. It requires additional disk space because it materializes HDF5 virtual columns.
