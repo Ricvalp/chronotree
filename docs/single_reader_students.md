@@ -175,24 +175,23 @@ Jobs 03–04 request two B200s and jobs 05–06 request two H200s, each for 36 h
 
 The standalone sweep visits `step_*.pt` snapshots in increasing student-step order. For each frozen student it generates 16,000 matched candidate labels from fitting demonstrations, accounting for negative and zero gains. One 10,000-update router fit supplies both the 5k and 10k endpoints. Each endpoint gets the same student, 200 official validation episodes, execution settings and packet proposals. A rerun visits newly saved checkpoints and reuses completed compatible work.
 
-Submit these commands from the **main** HPC checkout with `STMEM_CODE_ROOT` pointing to the new worktree. Each array evaluates one student at a time on four dedicated B200s with four simulation workers per GPU. Each allocation requests 64 CPUs, 192 GB of host RAM and 36 hours. The router fit uses one GPU, and each rollout phase distributes its episodes across all four GPUs.
+For the completed TREE-128 and FLAT-128 students, submit one array from the main HPC checkout. The concurrency limit gives one student at a time four H200s. Each rollout phase runs eight independent simulator workers per GPU. The router fit uses one GPU.
 
 ```bash
 cd /hpc/home/phi/rvalperga/chronotree
-export STMEM_CODE_ROOT="${PWD}_a2a_random_only"
-
-# Evaluate the two earlier students, filling in missing random baselines.
-sbatch --array=0-1%1 "$STMEM_CODE_ROOT/hpc/jobs/evaluate_student_routers.sbatch" \
-  --include-random runs/{a2a_01,a2a_02}/seed0/compact
-
-# When the resumed students have numbered checkpoints, use their training baselines.
-sbatch --array=0-3%1 "$STMEM_CODE_ROOT/hpc/jobs/evaluate_student_routers.sbatch" \
-  runs/{a2a_03,a2a_04,a2a_05,a2a_06}/seed0/compact
+mkdir -p hpc/logs
+STMEM_CODE_ROOT="$PWD" sbatch --array=0-1%1 \
+  --partition=gpuq --gres=gpu:h200:4 --cpus-per-task=64 --mem=256G \
+  hpc/jobs/evaluate_student_routers.sbatch \
+  --workers-per-gpu 8 --include-random --log-to-training-run \
+  runs/{a2a_07,a2a_08}/seed0/compact
 ```
 
-Each array has its own concurrency limit. To cap the combined allocation at four GPUs, submit the second array after the first finishes. For a single student, omit `--array` and pass one directory. Slurm output goes to `hpc/logs/a2a_router_eval_<array>_<index>.{out,err}`. Submit again after a walltime interruption or when more numbered snapshots have arrived.
+The array requests 36 hours per student. For a single student, omit `--array` and pass one directory. Slurm output goes to `hpc/logs/a2a_router_eval_<array>_<index>.{out,err}`. Submit the same command after a walltime interruption or when more numbered snapshots have arrived. Keep the worker count on retry so partially completed rollout shards retain their episode assignment.
 
-The Slurm sweep defaults to the `chronotree-routers` W&B project and honors an exported `WANDB_PROJECT`. It produces one evaluation run per student across checkpoints, named for example `a2a_01-router-sweep`. It uses `rollout/checkpoint_step` for the 5k, 10k and available random results. Success-rate metrics are fractions of episodes, and macro success gives each task equal weight. The sweep imports a completed matching training random result when available. With the default options it leaves random missing for a checkpoint whose training-time evaluation was skipped. Add `--include-random` to fill those gaps using the same seeds. On disk, sweep outputs and W&B tracking information are under `router_sweep/` in each student's compact directory. The W&B URL is in `tracking.json`. The two receipts, `best_router_5k.json` and `best_router_10k.json`, give the paths to the winning router and its student weights.
+With `--log-to-training-run`, the sweep uses the original student’s W&B identity from `seed0/compact/tracking.json`. Use `router_eval/checkpoint_step` as the X axis. For each of `random_packet`, `router_5k` and `router_10k`, the metrics include `_success_rate`, `_macro_success`, `_timeouts` and `_timeout_rate` under `router_eval/`. Rates are fractions. Without this option, Slurm defaults to a separate evaluation run in `chronotree-routers` and logs the results under `rollout/`.
+
+`--include-random` fills gaps in random validation and reuses a completed training result when its checkpoint, source, settings and episode roster match. Results are stored under `seed0/compact/router_sweep/`. The receipts `best_router_5k.json` and `best_router_10k.json` identify the winning routers and the student weights they used.
 
 ## What took five hours in the step-2,000 TREE evaluation
 

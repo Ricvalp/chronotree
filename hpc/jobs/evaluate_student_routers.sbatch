@@ -18,14 +18,26 @@ repo=$PWD
 code=${STMEM_CODE_ROOT:-$repo}
 python=${STMEM_PYTHON:-$repo/.venv/bin/python}
 options=()
-if [[ ${1:-} == --include-random ]]; then
-    options+=(--include-random)
-    shift
-fi
+workers=4
+while (( $# )); do
+    case "$1" in
+        --include-random|--log-to-training-run) options+=("$1"); shift ;;
+        --workers-per-gpu)
+            if [[ ! ${2:-} =~ ^[1-9][0-9]*$ ]]; then
+                echo "--workers-per-gpu requires a positive integer" >&2
+                exit 64
+            fi
+            workers=$2
+            shift 2 ;;
+        --) shift; break ;;
+        -*) echo "Unknown sweep option: $1" >&2; exit 64 ;;
+        *) break ;;
+    esac
+done
 runs=("$@")
 index=${SLURM_ARRAY_TASK_ID:-0}
 if (( $# == 0 || index >= $# )) || [[ $# -gt 1 && -z ${SLURM_ARRAY_TASK_ID:-} ]]; then
-    echo "Usage: sbatch [--array=0-N%1] $0 [--include-random] RUN_DIR [RUN_DIR ...]" >&2
+    echo "Usage: sbatch [--array=0-N%1] $0 [--include-random] [--log-to-training-run] [--workers-per-gpu N] RUN_DIR [RUN_DIR ...]" >&2
     exit 64
 fi
 run_dir=$(realpath -e -- "${runs[index]}")
@@ -38,4 +50,4 @@ cd "$code"
 exec bash "$code/hpc/run_job.sh" "$STMEM_STOP_FILE" \
     srun --ntasks=1 --cpus-per-task="${SLURM_CPUS_PER_TASK:-64}" --cpu-bind=cores --gpu-bind=none \
     "$python" -u scripts/evaluate_student_routers.py \
-    --run-dir "$run_dir" --num-gpus "${SLURM_GPUS_ON_NODE:-4}" --workers-per-gpu 4 "${options[@]}"
+    --run-dir "$run_dir" --num-gpus "${SLURM_GPUS_ON_NODE:-4}" --workers-per-gpu "$workers" "${options[@]}"

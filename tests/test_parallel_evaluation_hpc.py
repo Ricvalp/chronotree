@@ -20,6 +20,30 @@ from stmem.config import load_config
 REPO = Path(__file__).resolve().parents[1]
 
 
+def test_router_sweep_array_forwards_student_and_worker_options(tmp_path, monkeypatch):
+    submission = REPO / "hpc/jobs/evaluate_student_routers.sbatch"
+    srun = tmp_path / "srun"
+    srun.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+    srun.chmod(0o755)
+    runs = [tmp_path / "runs" / arm / "seed0/compact" for arm in ("a2a_07", "a2a_08")]
+    for path in runs:
+        path.mkdir(parents=True)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setenv("SLURM_SUBMIT_DIR", str(tmp_path))
+    monkeypatch.setenv("STMEM_CODE_ROOT", str(REPO))
+    monkeypatch.setenv("SLURM_JOB_ID", "synthetic_diagnostic")
+    monkeypatch.setenv("SLURM_ARRAY_TASK_ID", "1")
+    monkeypatch.setenv("SLURM_GPUS_ON_NODE", "4")
+    args = subprocess.check_output(
+        ["bash", submission, "--workers-per-gpu", "8", "--include-random", "--log-to-training-run", *runs],
+        text=True,
+    ).splitlines()
+    assert args[args.index("--run-dir"):] == [
+        "--run-dir", str(runs[1]), "--num-gpus", "4", "--workers-per-gpu", "8",
+        "--include-random", "--log-to-training-run",
+    ]
+
+
 @pytest.fixture
 def launcher(monkeypatch, tmp_path):
     for key in list(os.environ):

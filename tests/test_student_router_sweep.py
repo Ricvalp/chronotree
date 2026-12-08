@@ -188,3 +188,91 @@ def test_incompatible_training_result_never_enters_learning_curve(tmp_path):
         )
         is None
     )
+
+
+def test_attached_sweep_appends_each_result_once_to_original_training_run(tmp_path, monkeypatch):
+    import importlib.util
+    import subprocess
+
+    entrypoint = Path(__file__).resolve().parents[1] / 'scripts/evaluate_student_routers.py'
+    spec = importlib.util.spec_from_file_location('evaluate_student_routers', entrypoint)
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    monkeypatch.setattr(script, 'source_revision', lambda: {'source_sha256': 'fixture-source'})
+    run_dir = tmp_path / 'compact'
+    run_dir.mkdir()
+    root = run_dir / 'router_sweep'
+    training = {'id': 'student-id', 'entity': None, 'name': 'a2a_07', 'job_type': 'compact',
+                'project': 'chronotree', 'url': 'https://wandb.ai/original/chronotree/runs/student-id'}
+    atomic_json(training, run_dir / 'tracking.json')
+    monkeypatch.setenv('WANDB_PROJECT', 'chronotree-routers')
+    sdk = Mock()
+    init = Mock(return_value=sdk)
+    monkeypatch.setattr(wandb, 'init', init)
+
+    def generate(variant, step):
+        panel = root / f'step_{step:08}'
+        atomic_json({'step': step, 'manifest_sha256': variant, 'success_rate': .25, 'macro_success': .3,
+                     'episodes': 200, 'timeouts': 41, 'variant': variant}, panel / f'{variant}_result.json')
+
+    def first(command, *, env):
+        assert env['WANDB_MODE'] == 'disabled'
+        assert '--include-random' in command and '--log-to-training-run' not in command
+        atomic_json({'run_dir': str(run_dir), 'planned': list(range(200)),
+                     'source_sha256': 'fixture-source'}, root / 'protocol.json')
+        generate('random_packet', 10000)
+        proc = Mock(returncode=1)
+        proc.poll.side_effect = [None, None, 1, 1]
+        def wait(*, timeout):
+            if not sdk.log.called:
+                raise subprocess.TimeoutExpired(command, timeout)
+            generate('router_5k', 10000)
+        proc.wait.side_effect = wait
+        return proc
+
+    monkeypatch.setattr(script.subprocess, 'Popen', first)
+    args = ['--run-dir', str(run_dir), '--log-to-training-run', '--include-random']
+    with pytest.raises(subprocess.CalledProcessError):
+        script.main(args)
+    assert len(sdk.log.call_args_list) == 2
+    assert init.call_args.kwargs['resume'] == 'must'
+    assert init.call_args.kwargs['project'] == 'chronotree' and init.call_args.kwargs['entity'] == 'original'
+    assert init.call_args.kwargs['id'] == 'student-id' and 'config' not in init.call_args.kwargs
+    assert sdk.finish.call_args.kwargs == {'exit_code': 0}
+    generate('router_10k', 10000)
+    monkeypatch.setattr(script.subprocess, 'Popen', lambda *_args, **_kwargs: Mock(poll=lambda: 0, returncode=0))
+    sdk.finish.side_effect = RuntimeError('W&B sync interrupted')
+    with pytest.raises(RuntimeError, match='W&B sync interrupted'):
+        script.main(args)
+    assert len(sweep.read(root / 'training_wandb.json')['published']) == 2
+    sdk.finish.side_effect = None
+    script.main(args)
+    sessions = init.call_count
+    script.main(args)
+    assert init.call_count == sessions
+    assert len(sdk.log.call_args_list) == 4
+    for variant, call in zip(script.VARIANTS, sdk.log.call_args_list[:3], strict=True):
+        metrics, = call.args
+        assert not call.kwargs and metrics['router_eval/checkpoint_step'] == 10000
+        assert metrics[f'router_eval/{variant}_timeout_rate'] == 41 / 200
+        assert metrics[f'router_eval/{variant}_success_rate'] == .25
+    # A transient W&B outage must never terminate a live closed-loop evaluation.
+    generate('random_packet', 20000)
+    proc = Mock(returncode=0)
+    proc.poll.side_effect = [None, None, 0, 0]
+    proc.wait.side_effect = [subprocess.TimeoutExpired('sweep', 15), 0]
+    monkeypatch.setattr(script.subprocess, 'Popen', lambda *_args, **_kwargs: proc)
+    init.side_effect = [OSError('temporary outage'), sdk]
+    script.main(args)
+    proc.terminate.assert_not_called()
+    assert len(sweep.read(root / 'training_wandb.json')['published']) == 4
+    assert sweep.read(run_dir / 'tracking.json') == training
+    # The coordinator may have failed before it could validate an existing output tree.
+    protocol = sweep.read(root / 'protocol.json')
+    atomic_json(dict(protocol, source_sha256='different-source'), root / 'protocol.json')
+    monkeypatch.setattr(script.subprocess, 'Popen', lambda *_args, **_kwargs: Mock(poll=lambda: 1, returncode=1))
+    with pytest.raises(ValueError, match='different training directory, episode panel or source'):
+        script.main(args)
+    atomic_json(dict(training, status='running'), run_dir / 'tracking.json')
+    with pytest.raises(ValueError, match='still appears active'):
+        script.main(args)
