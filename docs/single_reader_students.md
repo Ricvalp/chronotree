@@ -116,6 +116,21 @@ Compare sustained `seconds_per_update` for the *same student* and check the samp
 
 The existing allocation keeps its current reader until it ends. The launcher skips active and completed jobs. The switch is recorded in the attempt plan, training manifest and W&B summary. The saved training configuration and optimizer state carry over. These options apply to frozen-tokenizer arms.
 
+## Measure descriptor delivery for trainable tokenizers
+
+The four `a2a_03`–`a2a_06` students read the teacher's frozen, per-point CLIP descriptors and train the point-cloud tokenizer. To investigate their early stalls, run one diagnostic from the main HPC checkout.
+
+```bash
+mkdir -p hpc/logs
+sbatch --parsable hpc/jobs/benchmark_live_descriptors.sbatch
+```
+
+The job requests two B200s for up to one hour. Using the rendered `hpc/generated/a2a_03/config.yaml`, it replays the first four microbatches on each rank of optimizer update 10. The real training sampler and batch packing determine the historical and current frame references, their order, and padding. It measures the production descriptor prefetcher and host-to-GPU copies. Geometry planning, model computation, optimization and rollouts are outside the timed interval.
+
+The first pass reads the shared files under the node's existing page-cache conditions. The second pass reads the identical positions. If Slurm supplies writable disk-backed job scratch with sufficient space, the job also copies just the sampled FP16 ranges there, runs two passes, and verifies both ranks' complete output hashes. Site-provided scratch can be specified explicitly with `STMEM_BENCH_SCRATCH_ROOT`. The scratch sample packs gaps between source ranges and is freshly written, so this comparison includes data layout and page-cache effects. It does not isolate raw disk throughput. Copy time and bytes are reported separately. Temporary samples are removed on normal completion.
+
+The report is `runs/benchmarks/live_descriptors_JOBID.json`. Look at `cases[].seconds` (slower rank), `cases[].logical_GB_per_second` (both ranks combined), and `scratch.status`. Compare the first and repeat shared passes, then the repeat shared and scratch passes. Use an end-to-end training measurement to establish the eventual optimizer-step speedup. The shared/scratch byte comparison was verified locally using two CPU processes and two real VideoUnmask demonstrations. B200 timing comes from the HPC job.
+
 ## Training diagnostics and checkpoint evaluation
 
 Every ten optimizer updates the target-free attention probe uses fixed demonstration decisions and a fixed random frontier in the student's own reader family. In W&B, `attention/mass_history` is the fraction of decoder cross-attention on history. `attention/entropy_history_visual` measures how that mass is spread across historical visual tokens. `attention/entropy_all` covers the entire decoder context. The best-of-four arm uses a deployable random TREE frontier for this diagnostic. The probe and the training candidate comparison answer different questions.
