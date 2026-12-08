@@ -131,6 +131,20 @@ The first pass reads the shared files under the node's existing page-cache condi
 
 The report is `runs/benchmarks/live_descriptors_JOBID.json`. Look at `cases[].seconds` (slower rank), `cases[].logical_GB_per_second` (both ranks combined), and `scratch.status`. Compare the first and repeat shared passes, then the repeat shared and scratch passes. Use an end-to-end training measurement to establish the eventual optimizer-step speedup. The shared/scratch byte comparison was verified locally using two CPU processes and two real VideoUnmask demonstrations. B200 timing comes from the HPC job.
 
+### Measure the training benefit of a full node-local copy
+
+The two-B200 replay on the HPC took 39.19 seconds for the initial shared read, 1.01 seconds for the repeat, and 0.66 seconds for the verified local repeat. The full descriptor files used by `a2a_03` occupied 758.2 GiB. The node had 1.7 TiB available on `/tmp` at that time. The following pilot checks available space again on its assigned node.
+
+```bash
+cd /hpc/home/phi/rvalperga/chronotree
+mkdir -p hpc/logs
+sbatch --parsable hpc/jobs/benchmark_live_training.sbatch
+```
+
+One six-hour allocation requests two B200s, 64 CPUs and 192 GiB of RAM. Both runs use the `a2a_03` training recipe and start from the same selected teacher with the same seed, fresh optimizer, and original 200k-step learning-rate schedule. The shared-storage run performs 12 actual optimizer updates. The job then copies all configured descriptor files to a private node-local directory, verifies the copies by checksum and runs the same 12 updates again with the staged files. Geometry and teacher weights stay on the original storage. Both cases disable rollouts, attention probes, W&B and best-loss checkpointing for the timing comparison. Benchmark outputs and endpoint checkpoints stay under `runs/benchmarks/live_training_JOBID/`. The exit handler cleans up the pilot's temporary local copy. The space check requires the cache to fit while leaving 10% of the local filesystem's capacity free.
+
+`report.json` contains training-process wall times, copy and verification time, times for both ranks summarized by their maximum, and paired per-step losses. `comparison.subsequent_speedup` compares mean step times for updates 3–12. `comparison.break_even_updates` estimates how many updates would recover staging time if the measured savings continued. A null value means the staged run had no measured per-update saving in that window. Both cases inherit the OS page cache and the staged files have just been read back for verification. A longer run can show how the advantage changes as the shared cache warms.
+
 ## Training diagnostics and checkpoint evaluation
 
 Every ten optimizer updates the target-free attention probe uses fixed demonstration decisions and a fixed random frontier in the student's own reader family. In W&B, `attention/mass_history` is the fraction of decoder cross-attention on history. `attention/entropy_history_visual` measures how that mass is spread across historical visual tokens. `attention/entropy_all` covers the entire decoder context. The best-of-four arm uses a deployable random TREE frontier for this diagnostic. The probe and the training candidate comparison answer different questions.
