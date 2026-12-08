@@ -305,8 +305,8 @@ def render_script(plan, site, cfg, *, startup_module="hpc.train_compact"):
     lines.append(shlex.join([plan["python"], "-c", guard]))
     lines.append("export STMEM_STOP_FILE=" + shlex.quote(str(Path(plan["script"]).parent / "stops"))
                  + '/"${SLURM_JOB_ID:-local_$$}.stop"')
-    command = ["srun", "--ntasks=1", f"--cpus-per-task={plan['cpus']}", "--cpu-bind=cores", "--gpu-bind=none",
-               plan["python"], "-u", "-m", "torch.distributed.run", "--standalone", "--nnodes=1",
+    srun = ["srun", "--ntasks=1", f"--cpus-per-task={plan['cpus']}", "--cpu-bind=cores", "--gpu-bind=none"]
+    command = [*srun, plan["python"], "-u", "-m", "torch.distributed.run", "--standalone", "--nnodes=1",
                f"--nproc-per-node={plan['gpus']}", "-m", "stmem.train", "--stage", "compact",
                "--config", plan["config"], "--log-every", "1", "--attention-every", str(plan.get("attention_every", 10)),
                "--progress-every-seconds", "30"]
@@ -320,6 +320,14 @@ def render_script(plan, site, cfg, *, startup_module="hpc.train_compact"):
         command += ["--loader-workers", str(plan["loader_workers"])]
     if plan.get("scratch_no_recompute"):
         command.append("--scratch-no-recompute")
+    if plan.get("stage_features"):
+        gpu_check = ("import torch\n"
+                     f"for index in range({plan['gpus']}):\n"
+                     "    torch.empty(1, device=f'cuda:{index}')\n"
+                     "    print(f'GPU {index}: {torch.cuda.get_device_name(index)}', flush=True)")
+        lines.append(shlex.join([*srun, plan["python"], "-c", gpu_check]))
+        command = [plan["python"], "-m", "hpc.staged_training", "--config", plan["config"],
+                   "--scratch-root", plan["stage_features"], "--", *command]
     lines.append("exec " + shlex.quote(str(Path(code_root) / "hpc/run_job.sh"))
                  + ' "$STMEM_STOP_FILE" ' + shlex.join(command) + ' --stop-file "$STMEM_STOP_FILE"')
     return "\n".join(lines) + "\n"

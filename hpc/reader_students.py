@@ -196,6 +196,8 @@ def launch(repo, code_root, site, args, arm, cfg, teacher, fingerprint):
                     scratch_no_recompute=arm in SCRATCH_BUDGETS and args.scratch_no_recompute)
         if arm in A2A_ARMS:
             plan["job_name"] = arm
+        if args.stage_features is not None:
+            plan["stage_features"] = str(args.stage_features)
         if args.packed_root is not None:
             plan["packed_arrays_root"] = str(args.packed_root)
             plan["packed_arrays_manifest_sha256"] = sha256(args.packed_root / "manifest.json")
@@ -245,6 +247,8 @@ def main(argv=None):
     parser.add_argument("--steps", type=positive_integer, default=200_000)
     parser.add_argument("--candidates", type=int, choices=range(4, 9), default=4)
     parser.add_argument("--scratch-microbatch", type=positive_integer, default=4)
+    parser.add_argument("--stage-features", type=Path, metavar="NODE_LOCAL_DIR",
+                        help="Stage verified CLIP descriptors on node-local disk for trainable-tokenizer arms")
     parser.add_argument("--packed-root", type=Path,
                         help="Use verified shared arrays for frozen student history reads")
     parser.add_argument("--workers-per-rank", type=positive_integer,
@@ -275,6 +279,11 @@ def main(argv=None):
         # For a scratch-only job, the same published recipe suffices on its own.
         cache_plan = repo / "hpc/generated" / args.cache_name / "plan.json"
         initializations = {arm_recipe(arm)[2] for arm in args.arms}
+        if args.stage_features is not None:
+            if "teacher" in initializations:
+                parser.error("--stage-features requires trainable-tokenizer arms")
+            if not args.stage_features.is_absolute():
+                parser.error("--stage-features requires an absolute node-local directory")
         if (args.packed_root is not None or args.workers_per_rank is not None) and initializations != {"teacher"}:
             parser.error("--packed-root and --workers-per-rank require frozen-tokenizer arms")
         if "teacher" in initializations:

@@ -155,24 +155,21 @@ Every 2,000 optimizer steps the trainer attempts one asynchronous 200-episode va
 
 The original training W&B run logs `rollout/random_packet_success_rate` and `rollout/random_packet_macro_success` against `rollout/checkpoint_step`. The two can differ because 200 episodes across 16 tasks allocate either 12 or 13 per task. The random-packet result is available under `rollouts/random_packet/step_<step>/` beside the checkpoints. The trainer saves `last.pt`, `best_loss.pt`, the best random-rollout checkpoint in `rollouts/random_packet/best_rollout.pt` and immutable numbered checkpoints every 10k updates.
 
-### Retry the four trainable-tokenizer jobs
+### Run the four trainable-tokenizer jobs with node-local CLIP descriptors
 
-Job 90413 failed at the first attention probe when a background thread filled a pinned inference tensor. The descriptor reader fix is included here. After pushing this revision to `master`, run the following from the main HPC checkout. A separate worktree lets the two active students continue launching subprocesses from their existing checkout. The planner uses their shared main-checkout data, environment, training directories and submission receipts.
+HPC pilot **93912** measured the TREE student with 512 history tokens on two B200s. Across optimizer updates 3–12, shared storage took **17.85 s/update** and verified local descriptors took **6.34 s/update**. Copying and verifying the cache took **42.3 minutes**. At the observed saving of **11.51 s/update**, staging pays back after about **221 updates**, roughly **66 minutes from job start**. The largest absolute difference in the two runs' paired training losses was 0.00054. This short pilot measured one reader and node, with monitoring disabled. FLAT, H200 throughput and sustained training with rollouts need production measurements.
+
+After pushing the launcher update, run this from the main HPC checkout.
 
 ```bash
 cd /hpc/home/phi/rvalperga/chronotree
-git fetch origin
-export STMEM_CODE_ROOT="${PWD}_a2a_random_only"
-git worktree add --detach "$STMEM_CODE_ROOT" origin/master
-
-PYTHONPATH="$STMEM_CODE_ROOT/src:$STMEM_CODE_ROOT" \
-  .venv/bin/python "$STMEM_CODE_ROOT/hpc/reader_students.py" \
-  --site "$PWD/hpc/site_b200_4gpu.env" --h200-site "$PWD/hpc/site_h200_2gpu.env" \
-  --code-root "$STMEM_CODE_ROOT" --arms a2a_03 a2a_04 a2a_05 a2a_06 \
-  --resume --submit
+git pull --ff-only origin master
+PYTHONPATH="$PWD/src:$PWD" .venv/bin/python hpc/reader_students.py \
+  --arms a2a_03 a2a_04 a2a_05 a2a_06 \
+  --stage-features /tmp --resume --submit
 ```
 
-Create the worktree once. For later submissions, use the same path and repeat the Python command. The new trainer accepts the earlier checkpoint monitoring settings and resumes from each saved `last.pt`. If an allocation failed before saving any updates, training begins at step zero. The launcher reports inconsistent training artifacts and a missing recovery checkpoint. Jobs 03–04 request two B200s and jobs 05–06 request two H200s, each for 36 hours, with 200k total student updates.
+Jobs 03–04 request two B200s and jobs 05–06 request two H200s, each for 36 hours with a 200k-update training target. The launcher resumes from `last.pt`, starts at step zero after an empty attempt, and reports a missing checkpoint if training artifacts already exist. Active and completed arms are skipped. The compute node checks its actual scratch capacity. Overlapping jobs of the same user on the same node can read one verified copy. The last job to exit normally releases the local copy. To check the sustained benefit, compare the mean of `step_seconds_max_rank` over a few hundred updates in the student’s `metrics.jsonl`, with rollout activity identified separately.
 
 ### Evaluate saved checkpoints on dedicated GPUs
 

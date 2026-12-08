@@ -34,6 +34,14 @@ def staging(cache_input, tmp_path, monkeypatch):
     return cache_input, scratch
 
 
+@pytest.fixture
+def staged_training(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]))
+    from hpc import staged_training
+
+    return staged_training
+
+
 def test_stage_exact_bytes_and_runtime_paths_preserve_training_identity(staging, monkeypatch):
     (cfg, _, canonical, source), scratch = staging
     original_config = deepcopy(cfg)
@@ -66,6 +74,51 @@ def test_reuse_performs_no_copy_or_full_file_rehash(staging, monkeypatch):
     again = stage_features.stage_feature_cache(cfg, scratch)
     assert again["path"] == first["path"] and again["copied_bytes"] == 0
     assert again["reused_bytes"] == source.stat().st_size
+
+
+def test_live_jobs_share_one_copy_until_last_lease_exits(staging, staged_training, monkeypatch):
+    (cfg, _, _, source), scratch = staging
+    config_path = scratch.parent / "config.json"
+    config_path.write_text(json.dumps(cfg))
+    monkeypatch.setattr(staged_training, "check_local_disk", lambda *_: None)
+    monkeypatch.delenv("STMEM_STOP_FILE", raising=False)
+    private = scratch / f"a2a-live-features-{os.getuid()}"
+    command = ["sh", "-c", 'test -r "$STMEM_FEATURE_CACHE_ROOT/$1" && exit 42', "sh", source.name]
+    with staged_training._residency(private):
+        assert staged_training.run(config_path, scratch, command) == 42
+        staged, = private.rglob(source.name)
+        assert staged.read_bytes() == source.read_bytes()
+        monkeypatch.setattr(stage_features, "_copy_verified", lambda *_: pytest.fail("Redundant descriptor copy"))
+        assert staged_training.run(config_path, scratch, command) == 42
+        assert staged.is_file()
+    assert not staged.exists() and source.is_file()
+
+
+def test_stop_during_staging_skips_training_and_releases_last_lease(staging, staged_training, monkeypatch):
+    (cfg, _, _, source), scratch = staging
+    config_path = scratch.parent / "config.json"
+    config_path.write_text(json.dumps(cfg))
+    stop_file = scratch.parent / "allocation.stop"
+    monkeypatch.setattr(staged_training, "check_local_disk", lambda *_: None)
+    monkeypatch.setenv("STMEM_STOP_FILE", str(stop_file))
+    stage = staged_training.stage_feature_cache
+
+    def stage_and_request_stop(*args, **kwargs):
+        report = stage(*args, **kwargs)
+        stop_file.touch()
+        return report
+
+    monkeypatch.setattr(staged_training, "stage_feature_cache", stage_and_request_stop)
+    assert staged_training.run(config_path, scratch, ["must-not-start-training"]) == 75
+    assert not list(scratch.rglob(source.name)) and source.is_file()
+
+
+def test_live_scratch_disk_reserve_uses_only_pending_bytes(tmp_path, staged_training, monkeypatch):
+    monkeypatch.setattr(staged_training.shutil, "disk_usage", lambda _: SimpleNamespace(total=1000, free=200))
+    event = {"phase": "space_check", "path": str(tmp_path)}
+    staged_training._progress({**event, "required_bytes": 100, "reused_bytes": 850})
+    with pytest.raises(OSError, match="Insufficient local scratch"):
+        staged_training._progress({**event, "required_bytes": 101})
 
 
 def test_source_change_uses_new_namespace_and_changed_destination_is_rejected(staging):

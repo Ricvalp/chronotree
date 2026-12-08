@@ -3,6 +3,7 @@
 import importlib.util
 import json
 from pathlib import Path
+import shlex
 import subprocess
 
 import pytest
@@ -311,6 +312,41 @@ def test_packed_options_preserve_saved_frozen_config_and_pin_manifest(launcher, 
         reader_students.ready_plan(plan["startup_plan"])
     with pytest.raises(SystemExit):
         reader_students.main([*args[:-1], "a2a_03", "--packed-root", str(packed)])
+
+
+def test_staging_is_a_live_reader_runtime_option_on_resume(launcher, tmp_path):  # noqa: F811
+    args = ["--site", str(launcher.site), "--cache-name", "memory_fv_seed0", "--arms", "a2a_03"]
+    reader_students.main(args)
+    generated = launcher.repo / "hpc/generated/a2a_03"
+    original = json.loads((generated / "plan.json").read_text())
+    assert "hpc.staged_training" not in Path(original["script"]).read_text()
+    checkpoint = Path(original["output"]) / "last.pt"
+    checkpoint.parent.mkdir(parents=True)
+    checkpoint.write_bytes(b"synthetic launcher checkpoint")
+
+    # This directory only needs to exist on the allocated compute node.
+    scratch = tmp_path / "compute node scratch"
+    reader_students.main([*args, "--resume", "--stage-features", str(scratch)])
+    plan = json.loads((generated / "plan.json").read_text())
+    reader_students.ready_plan(plan["startup_plan"])
+    assert plan["stage_features"] == str(scratch)
+    assert plan["config_sha256"] == original["config_sha256"]
+    assert plan["resume"] == str(checkpoint)
+    script = Path(plan["script"])
+    subprocess.run(["bash", "-n", script], check=True)
+    argv = shlex.split(next(line for line in script.read_text().splitlines() if line.startswith("exec ")))
+    assert Path(argv[1]).name == "run_job.sh" and argv[2] == "$STMEM_STOP_FILE"
+    assert argv.index("hpc.staged_training") < argv.index("srun") < argv.index("stmem.train")
+    assert argv[argv.index("--scratch-root") + 1] == str(scratch)
+    assert argv[argv.index("--resume") + 1] == str(checkpoint)
+    assert argv[-2:] == ["--stop-file", "$STMEM_STOP_FILE"]
+
+
+def test_staging_rejects_mixed_frozen_and_live_arms_before_render(launcher):  # noqa: F811
+    with pytest.raises(SystemExit):
+        reader_students.main(["--site", str(launcher.site), "--cache-name", "memory_fv_seed0",
+                              "--arms", "a2a_03", "a2a_01", "--stage-features", "/tmp"])
+    assert not (launcher.repo / "hpc/generated/a2a_03/plan.json").exists()
 
 
 def test_best_loss_tracks_optimizer_updates_across_resume(cpu_training, cache_input, tmp_path):  # noqa: F811
