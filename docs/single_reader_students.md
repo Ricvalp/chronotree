@@ -193,6 +193,8 @@ With `--log-to-training-run`, the sweep uses the original student’s W&B identi
 
 `--include-random` fills gaps in random validation and reuses a completed training result when its checkpoint, source, settings and episode roster match. Results are stored under `seed0/compact/router_sweep/`. The receipts `best_router_5k.json` and `best_router_10k.json` identify the winning routers and the student weights they used.
 
+The attached W&B launcher prints `Starting checkpoint sweep for ...`. After checkpoint validation, the coordinator prints `Student step 10000, checkpoint ...` for a run with a first 10k snapshot. Array 94150 exited during module import in the earlier launcher. The corrected launcher runs the CLI in its child process. A CPU regression test exercises that subprocess through real checkpoint discovery.
+
 ## What took five hours in the step-2,000 TREE evaluation
 
 The December 7 random-packet phase took 324.9 minutes for 200 episodes on four workers sharing one training B200. They accumulated 1,153.4 worker-minutes inside episodes. History selection accounted for 305.2 worker-minutes, observation updates for 225.8, episode startup for 84.5 and flow decoding for 4.1. Component timers cover selected regions of the program and are not an exhaustive partition of elapsed time.

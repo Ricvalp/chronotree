@@ -106,7 +106,8 @@ def attached_sweep(options, forwarded):
             raise ValueError(f'Original training W&B identity changed for {path}')
         # Keep evaluation subprocess telemetry disabled. Brief publishing sessions append
         # to the original run only when completed, validated results are available.
-        command = [sys.executable, '-u', '-m', 'stmem.evaluation.student_router_sweep', *forwarded]
+        command = [sys.executable, '-u', str(Path(__file__).resolve()), *forwarded]
+        print(f'Starting checkpoint sweep for {run_dir}', flush=True)
         proc = subprocess.Popen(command, env={**os.environ, 'WANDB_MODE': 'disabled'})
         defer_publication = False
         try:
@@ -123,6 +124,8 @@ def attached_sweep(options, forwarded):
             publish_completed(output, run_dir, options.episodes, source_sha, identity, ledger)
             if proc.returncode:
                 raise subprocess.CalledProcessError(proc.returncode, command)
+            if not (output / 'protocol.json').is_file():
+                raise RuntimeError(f'Sweep exited successfully without writing its protocol in {output}')
         finally:
             if proc.poll() is None:
                 proc.terminate()
@@ -131,7 +134,7 @@ def attached_sweep(options, forwarded):
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('--run-dir', type=Path, required=True)
     parser.add_argument('--output', type=Path)
     parser.add_argument('--include-random', action='store_true', help='Fill any missing matched random evaluations')

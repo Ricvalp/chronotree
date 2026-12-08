@@ -2,6 +2,8 @@
 
 import json
 from pathlib import Path
+import subprocess
+import sys
 from unittest.mock import Mock
 
 import pytest
@@ -190,9 +192,21 @@ def test_incompatible_training_result_never_enters_learning_curve(tmp_path):
     )
 
 
+def test_attached_cli_executes_real_checkpoint_discovery(tmp_path):
+    entrypoint = Path(__file__).resolve().parents[1] / "scripts/evaluate_student_routers.py"
+    atomic_json({"job_type": "compact", "project": "fixture", "entity": "fixture", "id": "fixture"},
+                tmp_path / "tracking.json")
+    # An empty synthetic run must reach the coordinator and fail before any GPU or W&B work.
+    result = subprocess.run(
+        [sys.executable, entrypoint, "--run-dir", tmp_path, "--include-random", "--log-to-training-run"],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode != 0
+    assert f"No numbered student checkpoints in {tmp_path}" in result.stderr
+
+
 def test_attached_sweep_appends_each_result_once_to_original_training_run(tmp_path, monkeypatch):
     import importlib.util
-    import subprocess
 
     entrypoint = Path(__file__).resolve().parents[1] / 'scripts/evaluate_student_routers.py'
     spec = importlib.util.spec_from_file_location('evaluate_student_routers', entrypoint)
